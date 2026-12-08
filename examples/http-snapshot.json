@@ -1,0 +1,13 @@
+{
+  "scheme": "https",
+  "status": 200,
+  "headers": [
+    ["Content-Type", "text/html; charset=utf-8"],
+    ["Strict-Transport-Security", "max-age=31536000"],
+    ["Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"],
+    ["X-Content-Type-Options", "nosniff"],
+    ["Cache-Control", "private, no-store"],
+    ["Set-Cookie", "session=synthetic; Secure; HttpOnly; SameSite=Lax"]
+  ],
+  "session_cookie_names": ["session"]
+}

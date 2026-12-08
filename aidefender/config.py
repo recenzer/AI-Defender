@@ -1,0 +1,398 @@
+"""Conservative checks for explicit literal deployment settings.
+
+YAML support is limited to plain-key block mappings and sequences. This module
+does not expand YAML aliases, merges, includes, templates, substitutions, custom
+tags, or flow objects, and does not resolve effective manifests or server state.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+
+from .model import Finding
+
+
+_LIST = "[]"
+_MAPPING = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:\s+(.*)|$)")
+_BLOCK = re.compile(r"[|>](?:[1-9][+-]?|[+-][1-9]?|)")
+_COMPOSE = re.compile(r"(?:docker-)?compose(?:\.[a-z0-9_-]+)*\.ya?ml$")
+_COMMIT = re.compile(r"[0-9a-fA-F]{40}\Z")
+_DIGEST = re.compile(r"@sha256:[0-9a-fA-F]{64}\Z")
+_DOCKER_SOCKET = re.compile(r"(?:/var/run/docker\.sock|/run/docker\.sock|//\./pipe/docker_engine)(?::|$)")
+_ROOT = re.compile(r"(?:0+|root)(?::\S+)?\Z", re.IGNORECASE)
+_HEREDOC = re.compile(r"(?:^|\s)<<-?['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?(?:\s|$)")
+_KUBE_SPEC = {
+    "Pod": ("spec",),
+    "CronJob": ("spec", "jobTemplate", "spec", "template", "spec"),
+    **dict.fromkeys(
+        ("Deployment", "DaemonSet", "StatefulSet", "ReplicaSet", "Job", "ReplicationController"),
+        ("spec", "template", "spec"),
+    ),
+}
+_CONTAINER_SECURITY = frozenset(
+    (name, _LIST, "securityContext") for name in ("containers", "initContainers", "ephemeralContainers")
+)
+
+
+@dataclass(frozen=True)
+class _Entry:
+    path: tuple[str, ...]
+    value: str
+    line: int
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote = None
+    offset = 0
+    while offset < len(value):
+        char = value[offset]
+        previous = value[offset - 1] if offset else " "
+        if quote == '"' and char == "\\":
+            offset += 2
+            continue
+        if quote == "'" and value[offset:offset + 2] == "''":
+            offset += 2
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in {"'", '"'} and (previous.isspace() or previous in ":,[{"):
+            quote = char
+        elif char == "#" and previous.isspace():
+            return value[:offset].rstrip()
+        offset += 1
+    return value.rstrip()
+
+
+def _scalar(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
+
+
+def _yaml_documents(text: str) -> list[list[_Entry]]:
+    documents: list[list[_Entry]] = [[]]
+    stack: list[tuple[int, str]] = []
+    opaque_indent = None
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.lstrip(" ")
+        indent = len(raw) - len(stripped)
+        if not stripped or stripped.startswith(("#", "\t")):
+            continue
+        if opaque_indent is not None:
+            if indent > opaque_indent:
+                continue
+            opaque_indent = None
+        stripped = _strip_yaml_comment(stripped)
+        if not indent and stripped in {"---", "..."}:
+            if documents[-1]:
+                documents.append([])
+            stack.clear()
+            continue
+        item = re.match(r"-(?: +|$)", stripped)
+        item_indent = indent
+        while stack and (
+            stack[-1][0] > indent
+            or stack[-1][0] == indent and (not item or stack[-1][1] == _LIST)
+        ):
+            stack.pop()
+        if item:
+            stack.append((indent, _LIST))
+            indent += item.end()
+            stripped = stripped[item.end():]
+        mapping = _MAPPING.fullmatch(stripped)
+        if mapping is None:
+            if item and stripped:
+                if _BLOCK.fullmatch(stripped) or stripped.startswith(("{", "[", "&", "*", "!")):
+                    opaque_indent = item_indent
+                else:
+                    documents[-1].append(_Entry(tuple(key for _, key in stack), _scalar(stripped), lineno))
+            elif not item:
+                # Unsupported multiline structure: do not infer the meaning of its children.
+                opaque_indent = indent
+            continue
+        key, value = mapping.groups()
+        value = value or ""
+        stack.append((indent, key))
+        if _BLOCK.fullmatch(value) or value.startswith(("&", "*", "!", "{", "[")):
+            opaque_indent = indent
+            continue
+        documents[-1].append(_Entry(tuple(part for _, part in stack), _scalar(value), lineno))
+    return documents
+
+
+def _finding(path: str, line: int, rule: str, severity: str, message: str, remediation: str) -> Finding:
+    return Finding(rule=rule, severity=severity, path=path, line=line, message=message, remediation=remediation)
+
+
+def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
+    findings = []
+    for entry in entries:
+        if len(entry.path) < 3 or entry.path[0] != "services" or entry.path[1] == _LIST:
+            continue
+        option = entry.path[2:]
+        if option in {("privileged",), ("build", "privileged")} and entry.value.lower() == "true":
+            findings.append(_finding(
+                path, entry.line, "CFG-COMPOSE-PRIVILEGED", "high", "A Compose service requests privileged access.",
+                "Remove privileged mode and grant only the specific capabilities the service needs.",
+            ))
+        elif option in {("pid",), ("ipc",), ("userns_mode",), ("network_mode",)} and entry.value == "host":
+            findings.append(_finding(
+                path, entry.line, "CFG-COMPOSE-HOST-NAMESPACE", "medium", "A Compose service shares a host namespace.",
+                "Use a dedicated container namespace unless direct host sharing is required and reviewed.",
+            ))
+        elif option in {("volumes", _LIST), ("volumes", _LIST, "source")} and _DOCKER_SOCKET.match(entry.value):
+            findings.append(_finding(
+                path, entry.line, "CFG-COMPOSE-DOCKER-SOCKET", "high", "A Compose service mounts the Docker daemon socket.",
+                "Remove the socket mount or use a separate broker with narrowly scoped authorization.",
+            ))
+    return findings
+
+
+def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
+    header = {entry.path[0]: entry.value for entry in entries if len(entry.path) == 1}
+    if header.get("apiVersion", "").split("/", 1)[0] not in {"v1", "apps", "batch"}:
+        return []
+    prefix = _KUBE_SPEC.get(header.get("kind", ""))
+    if prefix is None:
+        return []
+    findings = []
+    for entry in entries:
+        if entry.path[:len(prefix)] != prefix:
+            continue
+        option = entry.path[len(prefix):]
+        value = entry.value.lower()
+        if option in {("hostPID",), ("hostIPC",), ("hostNetwork",)} and value == "true":
+            findings.append(_finding(
+                path, entry.line, "CFG-KUBE-HOST-NAMESPACE", "high", "A Kubernetes workload requests a host namespace.",
+                "Disable host namespace sharing for application workloads and enforce an admission policy.",
+            ))
+        elif option == ("volumes", _LIST, "hostPath", "path") and value:
+            findings.append(_finding(
+                path, entry.line, "CFG-KUBE-HOST-PATH", "high", "A Kubernetes workload mounts a host filesystem path.",
+                "Replace the hostPath volume with dedicated storage; restrict exceptions via admission policy.",
+            ))
+        elif option[:3] in _CONTAINER_SECURITY:
+            if option[3:] == ("privileged",) and value == "true":
+                findings.append(_finding(
+                    path, entry.line, "CFG-KUBE-PRIVILEGED", "high", "A Kubernetes container requests privileged access.",
+                    "Disable privileged mode and use an appropriate Pod Security Standard.",
+                ))
+            elif option[3:] == ("allowPrivilegeEscalation",) and value == "true":
+                findings.append(_finding(
+                    path, entry.line, "CFG-KUBE-ESCALATION", "medium", "A Kubernetes container explicitly permits privilege escalation.",
+                    "Set allowPrivilegeEscalation to false and test the workload with reduced permissions.",
+                ))
+            elif option[3:] == ("seccompProfile", "type") and entry.value == "Unconfined":
+                findings.append(_finding(
+                    path, entry.line, "CFG-KUBE-SECCOMP-OFF", "high", "A Kubernetes container explicitly disables seccomp confinement.",
+                    "Use RuntimeDefault or a reviewed localhost seccomp profile.",
+                ))
+    return findings
+
+
+def _workflow(path: str, entries: list[_Entry]) -> list[Finding]:
+    findings = []
+    for entry in entries:
+        option = entry.path
+        job_key = len(option) == 3 and option[0] == "jobs"
+        if (option == ("permissions",) or job_key and option[-1] == "permissions") and entry.value == "write-all":
+            findings.append(_finding(
+                path, entry.line, "CFG-GHA-WRITE-ALL", "high", "A workflow grants broad write permissions to its default token.",
+                "List the minimum permissions required and restrict write access to individual jobs.",
+            ))
+        step_uses = len(option) == 5 and option[0] == "jobs" and option[2:] == ("steps", _LIST, "uses")
+        if not (step_uses or job_key and option[-1] == "uses"):
+            continue
+        value = entry.value
+        if value.startswith(("./", "../", "${{")):
+            continue
+        if value.startswith("docker://"):
+            pinned = bool(_DIGEST.search(value))
+        elif re.fullmatch(r"[\w.-]+/[\w./-]+@[^\s]+", value):
+            pinned = bool(_COMMIT.fullmatch(value.rsplit("@", 1)[1]))
+        else:
+            continue
+        if not pinned:
+            findings.append(_finding(
+                path, entry.line, "CFG-GHA-MUTABLE-ACTION", "medium", "A workflow action or reusable workflow uses a mutable reference.",
+                "Pin the action to its verified full commit SHA (or the Docker image to its digest).",
+            ))
+    return findings
+
+
+def _dockerfile(path: str, text: str) -> list[Finding]:
+    findings = []
+    combined = ""
+    first_line = 0
+    final_user = None
+    pending_heredocs: list[str] = []
+    escape = "\\"
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if pending_heredocs:
+            if line == pending_heredocs[0]:
+                pending_heredocs.pop(0)
+            continue
+        if line.startswith("#"):
+            if lineno <= 5 and re.fullmatch(r"#\s*escape\s*=\s*[`\\]", line, re.IGNORECASE):
+                escape = line[-1]
+            continue
+        if not line:
+            continue
+        if not combined:
+            first_line = lineno
+        if line.endswith(escape):
+            combined += line[:-1] + " "
+            continue
+        parts = (combined + line).split(maxsplit=1)
+        combined = ""
+        if len(parts) != 2:
+            continue
+        name, arguments = parts[0].upper(), parts[1]
+        if name == "FROM":
+            final_user = None
+        elif name == "USER":
+            final_user = (first_line, arguments)
+        elif name == "RUN":
+            flags = re.match(r"(?:--\S+\s+)*", arguments).group()
+            if "--security=insecure" in flags.split():
+                findings.append(_finding(
+                    path, first_line, "CFG-DOCKER-BUILD-UNSANDBOXED", "high", "A Dockerfile disables the build sandbox for an instruction.",
+                    "Remove the insecure security mode and keep build steps inside the default sandbox.",
+                ))
+        if name in {"RUN", "COPY", "ADD"}:
+            pending_heredocs = _HEREDOC.findall(arguments)
+    if final_user and _ROOT.fullmatch(final_user[1]):
+        findings.append(_finding(
+            path, final_user[0], "CFG-DOCKER-EXPLICIT-ROOT", "medium", "A Dockerfile explicitly selects root in its final stage.",
+            "Use a dedicated non-root runtime user; assign required file permissions when building the image.",
+        ))
+    return findings
+
+
+def _sshd(path: str, text: str) -> list[Finding]:
+    checks = {
+        "permitrootlogin": ("yes", "CFG-SSH-ROOT-LOGIN", "high", "The SSH server config permits unrestricted direct root login.",
+                            "Set PermitRootLogin no and use a named administrator account."),
+        "permitemptypasswords": ("yes", "CFG-SSH-EMPTY-PASSWORD", "high", "The SSH server config permits empty passwords.",
+                                 "Set PermitEmptyPasswords no and prefer key-based authentication."),
+        "strictmodes": ("no", "CFG-SSH-STRICT-MODES-OFF", "medium", "The SSH server config disables ownership and permission checks.",
+                        "Set StrictModes yes and repair ownership or permissions before reloading SSH."),
+    }
+    findings = []
+    seen = set()
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        parts = re.split(r"\s*=\s*|\s+", line.partition("#")[0].strip(), maxsplit=1)
+        name = parts[0].lower()
+        if name == "match":
+            break
+        if name not in checks or len(parts) != 2 or name in seen:
+            continue
+        seen.add(name)
+        value, rule, severity, message, remediation = checks[name]
+        if parts[1].lower().strip('"') == value:
+            findings.append(_finding(path, lineno, rule, severity, message, remediation))
+    return findings
+
+
+_DOTENV_ASSIGN = re.compile(r"\s*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
+_DOTENV_QUOTE_END = {'"': re.compile(r'(?:\\.|[^"\\])*"'), "'": re.compile(r"(?:\\.|[^'\\])*'")}
+_PHP_INI_ASSIGN = re.compile(r'''\s*([A-Za-z_.]+)\s*=\s*(?:"([A-Za-z0-9]*)"|([A-Za-z0-9]*))\s*(?:;.*)?\Z''')
+
+
+def _dotenv(path: str, text: str) -> list[Finding]:
+    settings = {}
+    continuing = None
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if continuing:
+            if continuing.match(line):
+                continuing = None
+            continue
+        match = _DOTENV_ASSIGN.fullmatch(line)
+        if not match:
+            continue
+        name, raw = match.groups()
+        if raw.startswith(("'", '"')):
+            quote_end = _DOTENV_QUOTE_END[raw[0]]
+            quoted = quote_end.match(raw, 1)
+            value = ""
+            if quoted:
+                tail = raw[quoted.end():].strip()
+                if not tail or tail.startswith("#"):
+                    value = raw[1:quoted.end() - 1]
+            else:
+                continuing = quote_end
+        else:
+            value = raw.partition("#")[0].strip()
+        if name in {"APP_ENV", "APP_DEBUG"}:
+            settings[name] = (value.lower(), lineno)
+    environment, _ = settings.get("APP_ENV", (None, 0))
+    debug, lineno = settings.get("APP_DEBUG", (None, 0))
+    if not continuing and environment in {"production", "prod"} and debug in {"true", "(true)", "1"}:
+        return [_finding(path, lineno, "CFG-DOTENV-PRODUCTION-DEBUG", "high",
+                         "This dotenv file declares a production environment with APP_DEBUG enabled.",
+                         "Set APP_DEBUG=false and rebuild any cached production configuration.")]
+    return []
+
+
+def _php_ini(path: str, text: str) -> list[Finding]:
+    settings = {}
+    conditional = False
+    continuing = False
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if continuing:
+            continuing = not _DOTENV_QUOTE_END['"'].match(line)
+            continue
+        line = line.strip()
+        if line.startswith("["):
+            conditional = bool(re.match(r"\[\s*(?:path|host)\s*=", line, re.IGNORECASE))
+        if conditional or not line or line.startswith((";", "[")):
+            continue
+        match = _PHP_INI_ASSIGN.fullmatch(line)
+        if match:
+            value = match[2] if match[2] is not None else match[3]
+            settings[match[1]] = (value.lower(), lineno)
+        elif "=" in line:
+            name, value = line.split("=", 1)
+            settings.pop(name.strip(), None)
+            value = value.lstrip()
+            continuing = value.startswith('"') and not _DOTENV_QUOTE_END['"'].match(value, 1)
+
+    findings = []
+    for name, unsafe_values, rule, message, remediation in (
+        ("display_errors", {"1", "on", "yes", "true", "stdout"}, "CFG-PHP-DISPLAY-ERRORS",
+         "This PHP configuration explicitly enables error display.", "Disable display_errors for web requests and keep error details in protected logs."),
+        ("session.cookie_httponly", {"", "0", "off", "no", "false"}, "CFG-PHP-SESSION-COOKIE-JS-READABLE",
+         "This PHP configuration explicitly permits scripts to read the native session cookie.",
+         "Set session.cookie_httponly=On if the application uses native PHP sessions."),
+    ):
+        value, lineno = settings.get(name, (None, 0))
+        if value in unsafe_values:
+            findings.append(_finding(path, lineno, rule, "medium", message, remediation))
+    return findings
+
+
+def scan_config(path: str, text: str) -> list[Finding]:
+    """Check explicit configuration settings, without loading or running the project."""
+    filename = PurePosixPath(path.replace("\\", "/").lower())
+    basename = filename.name
+    if basename in {".env", ".env.prod", ".env.production"}:
+        return _dotenv(path, text)
+    if basename in {".user.ini", "php.ini", "php.ini-production"}:
+        return _php_ini(path, text)
+    if basename == "dockerfile" or basename.startswith("dockerfile.") or basename.endswith(".dockerfile"):
+        return _dockerfile(path, text)
+    if basename == "sshd_config" or (filename.parent.name == "sshd_config.d" and filename.suffix == ".conf"):
+        return _sshd(path, text)
+    if filename.suffix not in {".yml", ".yaml"}:
+        return []
+    if _COMPOSE.fullmatch(basename):
+        handler = _compose
+    elif filename.parent.parts[-2:] == (".github", "workflows"):
+        handler = _workflow
+    else:
+        handler = _kubernetes
+    return [finding for document in _yaml_documents(text) for finding in handler(path, document)]

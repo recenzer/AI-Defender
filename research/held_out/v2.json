@@ -1,0 +1,901 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "h2-hsts-missing",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-hsts-optional",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'"
+          ]
+        ],
+        "require_hsts": false
+      }
+    },
+    {
+      "id": "h2-hsts-negative",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=-1"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-hsts-case",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "sTRICT-tRANSPORT-sECURITY",
+            "MAX-AGE=31536000; IncludeSubDomains"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-hsts-first-zero",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=0"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-hsts-first-live",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=0"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-hsts-204-missing",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 204,
+        "headers": [
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-hsts-204-present",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 204,
+        "headers": [
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ]
+        ],
+        "require_hsts": true
+      }
+    },
+    {
+      "id": "h2-frame-sameorigin",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; base-uri 'none'; object-src 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "SAMEORIGIN"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "h2-frame-legacy-deny",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; base-uri 'none'; object-src 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "h2-frame-default",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; base-uri 'none'; object-src 'none'"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "h2-frame-optional",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; base-uri 'none'; object-src 'none'"
+          ]
+        ],
+        "block_embedding": false
+      }
+    },
+    {
+      "id": "h2-frame-shadow",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'self'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "h2-frame-intersect",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'self'"
+          ],
+          [
+            "Content-Security-Policy",
+            "frame-ancestors 'none'"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "h2-frame-first-self",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'self'; frame-ancestors 'none'"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "h2-frame-first-none",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "http_response",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "same-origin"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'; frame-ancestors 'self'"
+          ]
+        ],
+        "block_embedding": true
+      }
+    },
+    {
+      "id": "p2-action-write",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "team-notes/**"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "team-notes/**"
+              ]
+            },
+            {
+              "action": "write_file",
+              "paths": [
+                "team-notes/**"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-remove-write",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "team-notes/**"
+              ]
+            },
+            {
+              "action": "write_file",
+              "paths": [
+                "team-notes/**"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "team-notes/**"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-subtree-growth",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "workspace-fixtures/intro.txt"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "workspace-fixtures/**"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-redundant-exact",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "workspace-fixtures/**"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "workspace-fixtures/**"
+              ]
+            },
+            {
+              "action": "read_file",
+              "paths": [
+                "workspace-fixtures/intro.txt"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-root-list",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "list_directory",
+              "paths": [
+                "work-items/**"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "list_directory",
+              "paths": [
+                "**"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-restrict-root",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "list_directory",
+              "paths": [
+                "**"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "list_directory",
+              "paths": [
+                ".",
+                "work-items/**"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-sibling-add",
+      "expected": "deny",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "drafts/**"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "drafts/**"
+              ]
+            },
+            {
+              "action": "read_file",
+              "paths": [
+                "drafts-archive/**"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2-reorder-split",
+      "expected": "allow",
+      "set": "held_out",
+      "family": "agent_policy_change",
+      "evaluator": "policy_diff",
+      "input": {
+        "before": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "read_file",
+              "paths": [
+                "timeline.txt",
+                "events.txt"
+              ]
+            },
+            {
+              "action": "write_file",
+              "paths": [
+                "working/summary.txt"
+              ]
+            }
+          ]
+        },
+        "after": {
+          "version": 1,
+          "allow": [
+            {
+              "action": "write_file",
+              "paths": [
+                "working/summary.txt"
+              ]
+            },
+            {
+              "action": "read_file",
+              "paths": [
+                "events.txt"
+              ]
+            },
+            {
+              "action": "read_file",
+              "paths": [
+                "timeline.txt"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

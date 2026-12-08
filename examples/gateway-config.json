@@ -1,0 +1,11 @@
+{
+  "database": "./trusted-state/notification.sqlite",
+  "artifactRoot": "./verified-release",
+  "manifest": "./trusted-state/release.json",
+  "module": "guest.wasm",
+  "scope": "shop.notifications",
+  "revision": 17,
+  "issuerPublicKey": "./trusted-state/issuer-public.pem",
+  "releasePublicKey": "./trusted-state/release-public.pem",
+  "port": 8707
+}

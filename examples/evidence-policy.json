@@ -1,0 +1,10 @@
+{
+  "families": [
+    "application-access-control", "application-input-handling", "secrets", "dependency-risk",
+    "build-and-release", "server-configuration", "server-runtime-isolation",
+    "agent-tool-authorization", "agent-resource-limits", "incident-recovery"
+  ],
+  "min_per_outcome": 2995,
+  "min_family_pass_bp": 9990,
+  "min_outcome_score_bp": 9990
+}

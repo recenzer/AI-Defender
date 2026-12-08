@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "scope": "shop.production",
+  "revision": 17,
+  "checks": [
+    {"id": "artifact-scan", "kind": "scan", "threshold": "high"},
+    {"id": "http-at-release", "kind": "http", "file": "http-snapshot.json", "threshold": "high"},
+    {"id": "php-runtime", "kind": "php", "file": "php-snapshot.json", "threshold": "high"}
+  ]
+}

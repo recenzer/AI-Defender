@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "route": "status",
+  "status": 200,
+  "media_type": "text/html",
+  "require_hsts": true,
+  "block_embedding": true,
+  "session_cookie_names": [],
+  "require_cookie_fields": false
+}

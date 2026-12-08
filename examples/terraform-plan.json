@@ -1,0 +1,15 @@
+{
+  "format_version": "1.2",
+  "complete": true,
+  "errored": false,
+  "resource_changes": [{
+    "address": "aws_s3_bucket_public_access_block.example",
+    "mode": "managed",
+    "type": "aws_s3_bucket_public_access_block",
+    "change": {
+      "actions": ["create"], "before": null, "after_unknown": {},
+      "after": {"block_public_acls": true, "block_public_policy": true,
+                "ignore_public_acls": true, "restrict_public_buckets": true}
+    }
+  }]
+}

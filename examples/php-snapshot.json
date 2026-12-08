@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "production": true,
+  "sapi": "fpm-fcgi",
+  "https_only": true,
+  "native_sessions": true,
+  "ini": {"display_errors": "Off", "display_startup_errors": "Off", "log_errors": "On",
+          "allow_url_include": "Off", "session.use_strict_mode": "On", "session.use_only_cookies": "On",
+          "session.use_trans_sid": "Off", "session.use_cookies": "On", "session.cookie_secure": "On",
+          "session.cookie_httponly": "On"}
+}

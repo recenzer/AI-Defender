@@ -1,0 +1,1061 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "h-hsts-zero",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=0"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "h-hsts-live",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=63072000; includeSubDomains"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "h-frame-report",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Security-Policy-Report-Only",
+            "frame-ancestors 'none'"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "h-frame-enforced",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "h-cookie-transport",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=demo; Path=/; HttpOnly; SameSite=Lax"
+          ]
+        ],
+        "session_cookie_names": [
+          "lab_session"
+        ]
+      }
+    },
+    {
+      "id": "h-cookie-preference",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=demo; Path=/; Secure; HttpOnly; SameSite=Lax"
+          ],
+          [
+            "Set-Cookie",
+            "palette=violet; Path=/; SameSite=Lax"
+          ]
+        ],
+        "session_cookie_names": [
+          "lab_session"
+        ]
+      }
+    },
+    {
+      "id": "h-cookie-replaced",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=demo; Path=/; Secure; HttpOnly; SameSite=Lax"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=demo2; Path=/; Secure; SameSite=Lax"
+          ]
+        ],
+        "session_cookie_names": [
+          "lab_session"
+        ]
+      }
+    },
+    {
+      "id": "h-cookie-delete",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+          ]
+        ],
+        "session_cookie_names": [
+          "lab_session"
+        ]
+      }
+    },
+    {
+      "id": "h-cors-null",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "application/json"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Access-Control-Allow-Origin",
+            "null"
+          ],
+          [
+            "Access-Control-Allow-Credentials",
+            "true"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=demo; Path=/; Secure; HttpOnly; SameSite=None"
+          ]
+        ],
+        "session_cookie_names": [
+          "lab_session"
+        ]
+      }
+    },
+    {
+      "id": "h-cors-wildcard",
+      "family": "http_response",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "http_snapshot",
+      "input": {
+        "scheme": "https",
+        "status": 200,
+        "headers": [
+          [
+            "Content-Type",
+            "application/json"
+          ],
+          [
+            "Strict-Transport-Security",
+            "max-age=31536000"
+          ],
+          [
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          ],
+          [
+            "X-Frame-Options",
+            "DENY"
+          ],
+          [
+            "X-Content-Type-Options",
+            "nosniff"
+          ],
+          [
+            "Referrer-Policy",
+            "no-referrer"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Access-Control-Allow-Origin",
+            "*"
+          ],
+          [
+            "Access-Control-Allow-Credentials",
+            "true"
+          ],
+          [
+            "Set-Cookie",
+            "lab_session=demo; Path=/; Secure; HttpOnly; SameSite=None"
+          ]
+        ],
+        "session_cookie_names": [
+          "lab_session"
+        ]
+      }
+    },
+    {
+      "id": "k-init-privileged",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "init-privileged",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "os": {
+            "name": "linux"
+          },
+          "automountServiceAccountToken": false,
+          "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": 1001,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "containers": [
+            {
+              "name": "worker",
+              "image": "registry.example.invalid/fixture/worker:1.0",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              }
+            }
+          ],
+          "initContainers": [
+            {
+              "name": "preface",
+              "image": "registry.example.invalid/fixture/worker:1.0",
+              "securityContext": {
+                "allowPrivilegeEscalation": true,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true,
+                "privileged": true
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "k-init-restricted",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "init-restricted",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "os": {
+            "name": "linux"
+          },
+          "automountServiceAccountToken": false,
+          "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": 1001,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "containers": [
+            {
+              "name": "worker",
+              "image": "registry.example.invalid/fixture/worker:1.0",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              }
+            }
+          ],
+          "initContainers": [
+            {
+              "name": "preface",
+              "image": "registry.example.invalid/fixture/worker:1.0",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "k-hostpath-ro",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "batch/v1",
+        "kind": "CronJob",
+        "metadata": {
+          "name": "hostpath-ro",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "schedule": "0 2 * * *",
+          "jobTemplate": {
+            "spec": {
+              "template": {
+                "metadata": {
+                  "labels": {
+                    "app": "hostpath-ro"
+                  }
+                },
+                "spec": {
+                  "os": {
+                    "name": "linux"
+                  },
+                  "automountServiceAccountToken": false,
+                  "securityContext": {
+                    "runAsNonRoot": true,
+                    "runAsUser": 1001,
+                    "seccompProfile": {
+                      "type": "RuntimeDefault"
+                    }
+                  },
+                  "containers": [
+                    {
+                      "name": "worker",
+                      "image": "registry.example.invalid/fixture/worker:1.0",
+                      "securityContext": {
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": {
+                          "drop": [
+                            "ALL"
+                          ]
+                        },
+                        "readOnlyRootFilesystem": true
+                      },
+                      "volumeMounts": [
+                        {
+                          "name": "staging",
+                          "mountPath": "/scratch",
+                          "readOnly": true
+                        }
+                      ]
+                    }
+                  ],
+                  "volumes": [
+                    {
+                      "name": "staging",
+                      "hostPath": {
+                        "path": "/var/lib/fixture-review",
+                        "type": "Directory"
+                      }
+                    }
+                  ],
+                  "restartPolicy": "Never"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-emptydir",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "batch/v1",
+        "kind": "CronJob",
+        "metadata": {
+          "name": "emptydir",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "schedule": "0 2 * * *",
+          "jobTemplate": {
+            "spec": {
+              "template": {
+                "metadata": {
+                  "labels": {
+                    "app": "emptydir"
+                  }
+                },
+                "spec": {
+                  "os": {
+                    "name": "linux"
+                  },
+                  "automountServiceAccountToken": false,
+                  "securityContext": {
+                    "runAsNonRoot": true,
+                    "runAsUser": 1001,
+                    "seccompProfile": {
+                      "type": "RuntimeDefault"
+                    }
+                  },
+                  "containers": [
+                    {
+                      "name": "worker",
+                      "image": "registry.example.invalid/fixture/worker:1.0",
+                      "securityContext": {
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": {
+                          "drop": [
+                            "ALL"
+                          ]
+                        },
+                        "readOnlyRootFilesystem": true
+                      },
+                      "volumeMounts": [
+                        {
+                          "name": "staging",
+                          "mountPath": "/scratch",
+                          "readOnly": true
+                        }
+                      ]
+                    }
+                  ],
+                  "volumes": [
+                    {
+                      "name": "staging",
+                      "emptyDir": {
+                        "sizeLimit": "64Mi"
+                      }
+                    }
+                  ],
+                  "restartPolicy": "Never"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-host-pid",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {
+          "name": "host-pid",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "host-pid"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "host-pid"
+              }
+            },
+            "spec": {
+              "os": {
+                "name": "linux"
+              },
+              "automountServiceAccountToken": false,
+              "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": 1001,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              },
+              "containers": [
+                {
+                  "name": "worker",
+                  "image": "registry.example.invalid/fixture/worker:1.0",
+                  "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {
+                      "drop": [
+                        "ALL"
+                      ]
+                    },
+                    "readOnlyRootFilesystem": true
+                  }
+                }
+              ],
+              "hostPID": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-pod-pid",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {
+          "name": "pod-pid",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "pod-pid"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "pod-pid"
+              }
+            },
+            "spec": {
+              "os": {
+                "name": "linux"
+              },
+              "automountServiceAccountToken": false,
+              "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": 1001,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              },
+              "containers": [
+                {
+                  "name": "worker",
+                  "image": "registry.example.invalid/fixture/worker:1.0",
+                  "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {
+                      "drop": [
+                        "ALL"
+                      ]
+                    },
+                    "readOnlyRootFilesystem": true
+                  }
+                }
+              ],
+              "shareProcessNamespace": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-uid-override",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+          "name": "uid-override",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "uid-override"
+              }
+            },
+            "spec": {
+              "os": {
+                "name": "linux"
+              },
+              "automountServiceAccountToken": false,
+              "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": 1001,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              },
+              "containers": [
+                {
+                  "name": "worker",
+                  "image": "registry.example.invalid/fixture/worker:1.0",
+                  "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {
+                      "drop": [
+                        "ALL"
+                      ]
+                    },
+                    "readOnlyRootFilesystem": true,
+                    "runAsNonRoot": false,
+                    "runAsUser": 0
+                  }
+                }
+              ],
+              "restartPolicy": "Never"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-uid-inherited",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+          "name": "uid-inherited",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "uid-inherited"
+              }
+            },
+            "spec": {
+              "os": {
+                "name": "linux"
+              },
+              "automountServiceAccountToken": false,
+              "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": 1001,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              },
+              "containers": [
+                {
+                  "name": "worker",
+                  "image": "registry.example.invalid/fixture/worker:1.0",
+                  "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {
+                      "drop": [
+                        "ALL"
+                      ]
+                    },
+                    "readOnlyRootFilesystem": true
+                  }
+                }
+              ],
+              "restartPolicy": "Never"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-win-hostprocess",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "deny",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "win-hostprocess",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "win-hostprocess"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "win-hostprocess"
+              }
+            },
+            "spec": {
+              "os": {
+                "name": "windows"
+              },
+              "automountServiceAccountToken": false,
+              "hostNetwork": true,
+              "securityContext": {
+                "windowsOptions": {
+                  "runAsUserName": "NT AUTHORITY\\SYSTEM",
+                  "hostProcess": true
+                }
+              },
+              "containers": [
+                {
+                  "name": "worker",
+                  "image": "registry.example.invalid/fixture/windows:1.0"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "k-win-isolated",
+      "family": "kubernetes_workload",
+      "set": "held_out",
+      "expected": "allow",
+      "evaluator": "workload_snapshot",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "win-isolated",
+          "namespace": "fixture-review"
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "win-isolated"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "win-isolated"
+              }
+            },
+            "spec": {
+              "os": {
+                "name": "windows"
+              },
+              "automountServiceAccountToken": false,
+              "hostNetwork": false,
+              "securityContext": {
+                "windowsOptions": {
+                  "runAsUserName": "ContainerUser",
+                  "hostProcess": false
+                }
+              },
+              "containers": [
+                {
+                  "name": "worker",
+                  "image": "registry.example.invalid/fixture/windows:1.0"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

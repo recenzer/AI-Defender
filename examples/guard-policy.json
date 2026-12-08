@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "allow": [{"action": "read_file", "paths": ["README.md", "research/**"]}]
+}

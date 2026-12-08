@@ -1,0 +1,15 @@
+permitrootlogin no
+passwordauthentication no
+permitemptypasswords no
+authenticationmethods publickey
+strictmodes yes
+permituserenvironment no
+disableforwarding yes
+gatewayports no
+allowtcpforwarding no
+permitlisten none
+kexalgorithms curve25519-sha256
+ciphers chacha20-poly1305@openssh.com
+macs hmac-sha2-256-etm@openssh.com
+hostkeyalgorithms ssh-ed25519,rsa-sha2-256
+pubkeyacceptedalgorithms ssh-ed25519,rsa-sha2-512

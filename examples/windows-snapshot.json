@@ -1,0 +1,9 @@
+{
+  "firewall": {"policy_store": "ActiveStore", "profiles": [
+    {"Name": "Domain", "Enabled": true, "DefaultInboundAction": "Block"},
+    {"Name": "Private", "Enabled": true, "DefaultInboundAction": "Block"},
+    {"Name": "Public", "Enabled": true, "DefaultInboundAction": "Block"}
+  ]},
+  "defender": {"AMRunningMode": "Normal", "AMServiceEnabled": true, "AntivirusEnabled": true,
+               "RealTimeProtectionEnabled": true}
+}

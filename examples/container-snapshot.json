@@ -1,0 +1,7 @@
+{
+  "Platform": "linux",
+  "Config": {"User": "1000:1000"},
+  "HostConfig": {"Privileged": false, "NetworkMode": "bridge", "PidMode": "", "IpcMode": "private",
+                 "UTSMode": "", "UsernsMode": "", "CapAdd": null, "SecurityOpt": null},
+  "Mounts": []
+}

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "challenge": "challenge.json",
+  "snapshots": [
+    {"check": "http-at-release", "target": "web-one", "key": "web-one.pem", "envelope": "http-signed.json"},
+    {"check": "php-runtime", "target": "web-one", "key": "web-one.pem", "envelope": "php-signed.json"}
+  ]
+}

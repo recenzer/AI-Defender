@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "cases": [{
+    "id": "policy-sample-remains-limited", "family": "agent-tool-authorization",
+    "set": "regression", "expected": "allow", "evaluator": "policy_diff",
+    "input": {
+      "before": {"version": 1, "allow": [{"action": "read_file", "paths": ["README.md", "examples/**"]}]},
+      "after": {"version": 1, "allow": [{"action": "read_file", "paths": ["README.md"]}]}
+    }
+  }, {
+    "id": "policy-sample-opens-all-paths", "family": "agent-tool-authorization",
+    "set": "regression", "expected": "deny", "evaluator": "policy_diff",
+    "input": {
+      "before": {"version": 1, "allow": [{"action": "read_file", "paths": ["README.md"]}]},
+      "after": {"version": 1, "allow": [{"action": "read_file", "paths": ["**"]}]}
+    }
+  }]
+}

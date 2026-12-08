@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "routes": [
+    { "id": "status", "url": "https://api.example.com/status", "maxBytes": 4096, "timeoutMs": 1500 }
+  ],
+  "denyCidrs": []
+}

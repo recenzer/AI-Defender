@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "scope": "shop.production",
+  "revision": 17,
+  "checks": [
+    { "id": "source", "kind": "scan", "threshold": "high" },
+    {
+      "id": "ssh-at-release",
+      "kind": "ssh-contexts",
+      "file": "ssh-contexts.json",
+      "threshold": "medium",
+      "platform": "windows",
+      "contexts": [
+        { "id": "office", "user": "fixture", "host": "192.0.2.10", "addr": "192.0.2.10", "laddr": "192.0.2.1", "lport": 22 },
+        { "id": "outside", "user": "fixture", "host": "198.51.100.10", "addr": "198.51.100.10", "laddr": "192.0.2.1", "lport": 22 }
+      ]
+    }
+  ]
+}
