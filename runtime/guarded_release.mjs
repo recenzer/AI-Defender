@@ -72,7 +72,7 @@ function main([pythonPath, artifact, evidencePath, planPath, scope, revisionText
   if (npmCache && (!isAbsolute(cachePath) || !lstatSync(cachePath).isDirectory() ||
       artifactContains(root, npmCache) || artifactContains(npmCache, root))) return 2;
 
-  return withArtifactSnapshot(root, (snapshot) => {
+  const approval = withArtifactSnapshot(root, (snapshot) => {
     const assess = (inputs, verifiedPlan, observations) => {
       const status = maySign(python, snapshot, inputs, verifiedPlan, scope, revision, npmCache);
       if (status !== 0) return status;
@@ -81,14 +81,18 @@ function main([pythonPath, artifact, evidencePath, planPath, scope, revisionText
       const publicKey = createPublicKey(signingKey);
       if (observations && !observations.distinct(publicKey)) return 2;
       const envelope = createRelease(snapshot, scope, revision, signingKey);
-      if (!verifyRelease(root, envelope, scope, revision, publicKey).verified ||
-          (observations && !observations.fresh())) return 2;
-      process.stdout.write(JSON.stringify(envelope) + '\n');
-      return 0;
+      return { envelope, publicKey, observations };
     };
     return control ? withAttestedEvidence(snapshot, evidence, plan, control, scope, revision, assess)
       : assess(evidence, plan, null);
   });
+  if (typeof approval === 'number') return approval;
+  const { envelope, publicKey, observations } = approval;
+  // Both snapshot scopes must clean up before any signed approval leaves the process.
+  if (!verifyRelease(root, envelope, scope, revision, publicKey).verified ||
+      (observations && !observations.fresh())) return 2;
+  process.stdout.write(JSON.stringify(envelope) + '\n');
+  return 0;
 }
 
 try {

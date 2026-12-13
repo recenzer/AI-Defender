@@ -6,6 +6,7 @@ import { setGlobalProxyFromEnv } from 'node:http';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { collectHttpSnapshot } from '../runtime/collect_http.mjs';
 import { createEgressBroker, createEgressObserver, pinnedGet, pinnedObserve } from '../runtime/egress.mjs';
@@ -98,6 +99,40 @@ test('lookup failure is redacted and the deadline cancels pending lookup', async
   assert.equal(cancelled, true);
 });
 
+test('the elapsed deadline applies even before the abort timer callback runs', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const short = { ...policy, routes: [{ ...approved, timeoutMs: 100 }] };
+  const request = { route: 'status' };
+  let connections = 0;
+  let lookupSignal;
+  const lateLookup = createEgressBroker(short, {
+    lookup: (_name, signal) => {
+      lookupSignal = signal;
+      now += 100;
+      assert.equal(signal.aborted, false);
+      return Promise.resolve([publicA]);
+    },
+    transport: () => { connections++; return { status: 'ok' }; },
+  });
+  assert.deepEqual(await lateLookup.get(request), { status: 'deadline' });
+  assert.equal(lookupSignal.aborted, true);
+  assert.equal(connections, 0);
+
+  let transportSignal;
+  const lateTransport = createEgressObserver(short, {
+    lookup: () => Promise.resolve([publicA]),
+    transport: (_destination, signal) => {
+      transportSignal = signal;
+      now += 100;
+      assert.equal(signal.aborted, false);
+      return Promise.resolve({ status: 'ok', code: 200, rawHeaders: [] });
+    },
+  });
+  assert.deepEqual(await lateTransport.observe(request), { status: 'deadline' });
+  assert.equal(transportSignal.aborted, true);
+});
+
 test('the ninth simultaneous request is rejected and completed requests release capacity', async () => {
   let release;
   const pending = new Promise((resolve) => { release = resolve; });
@@ -145,6 +180,11 @@ test('real loopback HTTPS validates identity, restricts the reply and never foll
         case '/streamed': res.writeHead(200).write('a'.repeat(40)); res.end('b'.repeat(40)); break;
         case '/encoded': res.writeHead(200, { 'Content-Encoding': 'gzip' }).end('fixture'); break;
         case '/slow': res.writeHead(200).write('a'); break;
+        case '/upgrade':
+          pendingClose.set(req.url, once(res.socket, 'close'));
+          res.writeHead(101, { Connection: 'Upgrade', Upgrade: 'websocket' }).end();
+          break;
+        case '/closed': req.socket.destroy(); break;
         case '/header-overflow':
           res.writeHead(200, Array.from({ length: 257 }, () => ['X-Test', 'a']).flat()).end();
           break;
@@ -229,5 +269,19 @@ test('real loopback HTTPS validates identity, restricts the reply and never foll
             }
           }
         }
+      });
+
+    await t.test('rejects protocol upgrades, closes the connection and finishes the request',
+      { timeout: 5000 }, async () => {
+        const routes = ['upgrade', 'closed', 'status'];
+        const broker = createEgressBroker({ ...policy, routes: routes.map((id) =>
+          ({ ...approved, id, url: `https://fixture.example.com/${id}` })) }, {
+          lookup: async () => [publicA],
+          transport: (route, signal) => pinnedGet({ ...route, address: '127.0.0.1' }, signal, options),
+        });
+        assert.deepEqual(await broker.get({ route: 'upgrade' }), { status: 'upstream_rejected' });
+        await pendingClose.get('/upgrade');
+        assert.deepEqual(await broker.get({ route: 'closed' }), { status: 'connection_failed' });
+        assert.deepEqual(await broker.get({ route: 'status' }), { status: 'ok', body: Buffer.from('{"ok":true}') });
       });
   });

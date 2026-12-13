@@ -1,9 +1,9 @@
 """Match a local package inventory to offline OSV records.
 
 The matching subset follows https://ossf.github.io/osv-schema/. Use canonical OSV
-ecosystem and package identifiers in the inventory, including ecosystem suffixes
-and normalized PyPI names. Explicit versions are compared literally. SEMVER
-ranges use SemVer 2.0 precedence, and PyPI ECOSYSTEM ranges use PEP 440
+ecosystem identifiers in the inventory, including ecosystem suffixes. PyPI project
+names are validated and normalized before matching. Explicit versions are compared
+literally. SEMVER ranges use SemVer 2.0 precedence, and PyPI ECOSYSTEM ranges use PEP 440
 precedence if the optional packaging library is available. This consumer does
 not validate the full OSV schema, check freshness or provenance, or use
 advisory descriptions, references, or repository URLs. Other ranges remain
@@ -18,10 +18,12 @@ from dataclasses import dataclass
 from datetime import date
 
 from . import python_versions
+from .secrets import secret_matches
 from .semver import SemverRange, compile_events, precedence
 
 
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9:_.-]+")
+_PYPI_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _SCHEMA_VERSION = re.compile(r"1\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 _UTC_TIMESTAMP = re.compile(
     r"(?P<day>[0-9]{4}-[0-9]{2}-[0-9]{2})T"
@@ -30,6 +32,8 @@ _UTC_TIMESTAMP = re.compile(
 
 Package = tuple[str, str, str]
 Timestamp = tuple[str, str, str]
+OSV_QUERY_SOURCE = "https://api.osv.dev/v1/querybatch"
+OSV_QUERY_MAX_AGE = 24 * 60 * 60
 
 
 class AdvisoryDataError(ValueError):
@@ -87,6 +91,12 @@ def _identifier(value: object, field: str) -> str:
     if _IDENTIFIER.fullmatch(result) is None:
         raise AdvisoryDataError(f"{field} must be an OSV identifier")
     return result
+
+
+def _pypi_name(name: str, field: str) -> str:
+    if _PYPI_NAME.fullmatch(name) is None:
+        raise AdvisoryDataError(f"{field} must be a valid PyPI project name")
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _timestamp(value: object, field: str) -> Timestamp:
@@ -152,6 +162,8 @@ def _parse_affected(value: object, field: str) -> _Affected:
         package = _object(item["package"], f"{field}.package")
         ecosystem = _text(package.get("ecosystem"), f"{field}.package.ecosystem")
         name = _text(package.get("name"), f"{field}.package.name")
+        if ecosystem == "PyPI" and name != "*":
+            name = _pypi_name(name, f"{field}.package.name")
     versions = frozenset(
         _text(version, f"{field}.versions[{index}]")
         for index, version in enumerate(_array(item.get("versions", []), f"{field}.versions"))
@@ -201,19 +213,76 @@ def _latest_advisories(advisories: object) -> dict[str, _Advisory]:
     return latest
 
 
+def _package_identity(item: dict, field: str) -> Package:
+    ecosystem = _text(item.get("ecosystem"), f"{field}.ecosystem")
+    name = _text(item.get("name"), f"{field}.name")
+    version = _text(item.get("version"), f"{field}.version")
+    if "*" in (ecosystem, name, version):
+        raise AdvisoryDataError(f"{field} must identify an exact package and version")
+    if ecosystem == "PyPI":
+        name = _pypi_name(name, f"{field}.name")
+    return ecosystem, name, version
+
+
 def _parse_inventory(raw: object) -> set[Package]:
     data = _object(raw, "inventory")
     packages = set()
     for index, entry in enumerate(_array(data.get("packages"), "inventory.packages")):
         base = f"inventory.packages[{index}]"
-        item = _object(entry, base)
-        ecosystem = _text(item.get("ecosystem"), f"{base}.ecosystem")
-        name = _text(item.get("name"), f"{base}.name")
-        version = _text(item.get("version"), f"{base}.version")
-        if "*" in (ecosystem, name, version):
-            raise AdvisoryDataError(f"{base} must identify an exact package and version")
-        packages.add((ecosystem, name, version))
+        packages.add(_package_identity(_object(entry, base), base))
     return packages
+
+
+def query_packages(inventory: dict) -> set[Package]:
+    """Use a complete inventory produced by the local lockfile collector."""
+    if not inventory["lockfiles"] or inventory["unsupported_files"] or inventory["omitted_packages"]:
+        raise AdvisoryDataError("dependency inventory is incomplete")
+    if "npm-shrinkwrap.json" in inventory["lockfiles"]:
+        raise AdvisoryDataError("the active npm lockfile cannot be established from shrinkwrap alone")
+    packages = _parse_inventory(inventory)
+    if not packages:
+        raise AdvisoryDataError("dependency inventory has no queryable packages")
+    if any(next(secret_matches(value), None) is not None
+           for _, name, version in packages for value in (name, version)):
+        raise AdvisoryDataError("dependency inventory contains a credential-shaped name or version")
+    return packages
+
+
+def review_query_snapshot(raw: object, packages: set[Package], *, now: int) -> int:
+    """Count package/advisory matches in complete trusted OSV query evidence."""
+    data = _object(raw, "OSV query snapshot")
+    if (set(data) != {"version", "source", "started_at", "queries"} or type(data["version"]) is not int
+            or data["version"] != 1 or data["source"] != OSV_QUERY_SOURCE):
+        raise AdvisoryDataError("invalid OSV query snapshot fields")
+    started_at = data["started_at"]
+    if type(started_at) is not int or started_at <= 0 or not 0 <= now - started_at <= OSV_QUERY_MAX_AGE:
+        raise AdvisoryDataError("OSV query snapshot time is outside the allowed window")
+    queries = _array(data["queries"], "OSV snapshot queries")
+    if len(queries) != len(packages) or not packages:
+        raise AdvisoryDataError("OSV query snapshot does not match the inventory")
+    seen = set()
+    revisions: dict[str, Timestamp] = {}
+    count = 0
+    for query in queries:
+        item = _object(query, "OSV snapshot query")
+        if set(item) != {"ecosystem", "name", "version", "advisories"}:
+            raise AdvisoryDataError("invalid OSV snapshot query fields")
+        package = _package_identity(item, "OSV snapshot query")
+        if package not in packages or package in seen:
+            raise AdvisoryDataError("unknown or repeated OSV snapshot query")
+        seen.add(package)
+        ids = set()
+        for result in _array(item["advisories"], "OSV snapshot advisories"):
+            advisory = _object(result, "OSV snapshot advisory")
+            if set(advisory) != {"id", "modified"}:
+                raise AdvisoryDataError("invalid OSV snapshot advisory fields")
+            identifier = _identifier(advisory["id"], "OSV snapshot advisory id")
+            revision = _timestamp(advisory["modified"], "OSV snapshot advisory modified")
+            if identifier in ids or revisions.setdefault(identifier, revision) != revision:
+                raise AdvisoryDataError("repeated or inconsistent OSV snapshot advisory")
+            ids.add(identifier)
+        count += len(ids)
+    return count
 
 
 def _package_fields(package: Package) -> dict[str, str | None]:

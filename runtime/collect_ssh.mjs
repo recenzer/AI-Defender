@@ -16,9 +16,10 @@ const localPlatform = windows ? 'windows' : 'unix';
 const maxBytes = 1024 * 1024;
 const commonFields = ['passwordauthentication', 'permitemptypasswords', 'authenticationmethods', 'disableforwarding',
   'gatewayports', 'allowtcpforwarding', 'permitlisten', 'kexalgorithms', 'ciphers', 'macs', 'hostkeyalgorithms',
-  'pubkeyacceptedalgorithms'];
+  'pubkeyacceptedalgorithms', 'loglevel'];
 const acquireFields = new Set(windows ? commonFields : [...commonFields,
-  'permitrootlogin', 'strictmodes', 'permituserenvironment', 'kbdinteractiveauthentication']);
+  'permitrootlogin', 'strictmodes', 'permituserenvironment', 'kbdinteractiveauthentication',
+  'x11forwarding', 'x11uselocalhost']);
 const aliases = new Map([['pubkeyacceptedkeytypes', 'pubkeyacceptedalgorithms'],
   ['challengeresponseauthentication', 'kbdinteractiveauthentication']]);
 
@@ -77,6 +78,7 @@ function project(raw) {
     }
     values.set(name, value);
   }
+  if (!values.has('loglevel')) throw new Error('OpenSSH did not report LogLevel');
   return [...values].map(([key, value]) => `${key} ${value}\n`).join('');
 }
 
@@ -100,7 +102,6 @@ export function collectSshContexts(binary, config, planBytes, check, run = spawn
     });
     if (result.error || result.status !== 0 || result.stderr.length) throw new Error('OpenSSH test mode failed');
     const settings = project(result.stdout);
-    if (!settings) throw new Error('OpenSSH did not report effective settings');
     rows.push({ id, digest, settings });
   }
   if (sha256(readBytes(config, maxBytes)) !== configDigest) throw new Error('OpenSSH configuration changed');

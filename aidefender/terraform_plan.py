@@ -1,4 +1,4 @@
-"""Read selected access-control changes from an offline Terraform AWS JSON plan.
+"""Read selected security configuration changes from an offline Terraform AWS JSON plan.
 
 This module checks planned settings, not live reachability or effective access.
 It does not evaluate AWS routing, account/org overlays, IAM/bucket policy, the
@@ -24,12 +24,36 @@ _OTHER_ACTIONS = {("no-op",), ("read",), ("delete",), ("forget",)}
 _SECURITY_GROUPS = {"aws_security_group", "aws_default_security_group", "aws_security_group_rule", "aws_vpc_security_group_ingress_rule"}
 _S3_BLOCK = {"aws_s3_account_public_access_block", "aws_s3_bucket_public_access_block"}
 _S3_ACL = {"aws_s3_bucket_acl", "aws_s3_bucket"}
-_MANAGED = _SECURITY_GROUPS | _S3_BLOCK | _S3_ACL
+_AWS_SETTINGS = {
+    "aws_db_instance", "aws_cloudtrail", "aws_instance", "aws_eks_cluster", "aws_lambda_function_url",
+}
+_MANAGED = _SECURITY_GROUPS | _S3_BLOCK | _S3_ACL | _AWS_SETTINGS
 _BLOCK_FIELDS = {
     "block_public_acls": "TF-S3-BLOCK-PUBLIC-ACLS-OFF",
     "ignore_public_acls": "TF-S3-IGNORE-PUBLIC-ACLS-OFF",
     "block_public_policy": "TF-S3-BLOCK-PUBLIC-POLICY-OFF",
     "restrict_public_buckets": "TF-S3-RESTRICT-PUBLIC-BUCKETS-OFF",
+}
+_AWS_FLAGS = {
+    "aws_db_instance": (
+        ("publicly_accessible", True, "TF-RDS-PUBLIC-ACCESS", "high",
+         "The plan enables public accessibility for an RDS instance.",
+         "Disable public accessibility and verify database clients can use private connectivity."),
+        ("storage_encrypted", False, "TF-RDS-STORAGE-UNENCRYPTED", "high",
+         "The plan sets RDS instance storage encryption to off.",
+         "Use encrypted RDS storage and plan a supported migration for existing unencrypted data."),
+    ),
+    "aws_cloudtrail": (
+        ("enable_logging", False, "TF-CLOUDTRAIL-LOGGING-OFF", "high",
+         "The plan disables event logging on a CloudTrail trail.",
+         "Enable trail logging and verify delivery to the intended destination."),
+        ("enable_log_file_validation", False, "TF-CLOUDTRAIL-VALIDATION-OFF", "medium",
+         "The plan disables CloudTrail log file integrity validation.",
+         "Enable log file validation and verify that integrity checks run on retained logs."),
+        ("is_multi_region_trail", False, "TF-CLOUDTRAIL-SINGLE-REGION", "medium",
+         "The plan limits a CloudTrail trail to one AWS Region.",
+         "Verify that a multi-Region account or organization trail covers the other Regions."),
+    ),
 }
 
 
@@ -43,7 +67,7 @@ def _finding(rule: str, severity: str, line: int, message: str, remediation: str
 
 def _gap(line: int) -> Finding:
     return _finding("TF-PLAN-UNRESOLVED", "medium", line,
-                    "Relevant planned access settings for a supported resource are missing, unknown or not interpretable.",
+                    "Relevant planned security settings for a supported resource are missing, unknown or not interpretable.",
                     "Resolve the missing configuration or obtain a complete plan before relying on this review.")
 
 
@@ -218,6 +242,94 @@ def _s3_acl(kind: str, data: dict, mask: dict, line: int) -> list[Finding]:
     return []
 
 
+def _aws_flags(kind: str, data: dict, mask: dict, line: int) -> list[Finding]:
+    findings = []
+    unresolved = False
+    for field, insecure, rule, severity, message, remediation in _AWS_FLAGS[kind]:
+        value = _value(data, mask, field)
+        if value is insecure:
+            findings.append(_finding(rule, severity, line, message, remediation))
+        elif type(value) is not bool:
+            unresolved = True
+    if kind == "aws_db_instance":
+        retention = _value(data, mask, "backup_retention_period")
+        if type(retention) is not int or not 0 <= retention <= 35:
+            unresolved = True
+        elif retention == 0:
+            findings.append(_finding("TF-RDS-AUTOMATED-BACKUPS-OFF", "medium", line,
+                                     "The plan sets RDS automated backup retention to zero days.",
+                                     "Set a nonzero retention period or verify the instance has approved recovery coverage."))
+    if unresolved:
+        findings.append(_gap(line))
+    return findings
+
+
+def _aws_block(data: dict, mask: dict, field: str) -> tuple[dict, dict] | None:
+    items, unresolved = _items(data, mask, field, _SOURCE_COUNT)
+    if unresolved or len(items) != 1:
+        return None
+    block, block_mask = items[0]
+    if not isinstance(block, dict) or block_mask is not False and not isinstance(block_mask, dict):
+        return None
+    return block, block_mask or {}
+
+
+def _ec2_metadata(data: dict, mask: dict, line: int) -> list[Finding]:
+    block = _aws_block(data, mask, "metadata_options")
+    if block is None:
+        return [_gap(line)]
+    endpoint = _value(*block, "http_endpoint")
+    if endpoint == "disabled":
+        return []
+    tokens = _value(*block, "http_tokens")
+    if tokens == "required":
+        return []
+    if endpoint == "enabled" and tokens == "optional":
+        return [_finding("TF-EC2-IMDSV1-ALLOWED", "high", line,
+                         "The plan enables the instance metadata endpoint with optional tokens, which permits IMDSv1.",
+                         "Require IMDSv2 tokens, or disable the metadata endpoint if it is unused.")]
+    return [_gap(line)]
+
+
+def _eks_endpoint(data: dict, mask: dict, line: int, creating: bool) -> list[Finding]:
+    block = _aws_block(data, mask, "vpc_config")
+    if block is None:
+        return [_gap(line)]
+    public = _value(*block, "endpoint_public_access")
+    if public is False:
+        return []
+    if public is not True:
+        return [_gap(line)]
+    vpc, vpc_mask = block
+    cidrs, unresolved = _items(vpc, vpc_mask, "public_access_cidrs", _SOURCE_COUNT)
+    # The provider omits an empty allowlist in the request. A new endpoint uses
+    # the service default; an in-place update may retain an existing allowlist.
+    unrestricted = creating and not unresolved and vpc.get("public_access_cidrs") == [] and not cidrs
+    unresolved |= not cidrs and not unrestricted
+    for cidr, marker in cidrs:
+        if marker is not False:
+            unresolved = True
+            continue
+        ipv4 = _is_public_cidr(cidr, 4)
+        ipv6 = _is_public_cidr(cidr, 6)
+        unrestricted |= ipv4 is True or ipv6 is True
+        unresolved |= ipv4 is None and ipv6 is None
+    if unrestricted:
+        return [_finding("TF-EKS-PUBLIC-ENDPOINT-UNRESTRICTED", "high", line,
+                         "The plan enables the EKS public API endpoint without a network allowlist for at least one address family.",
+                         "Use a private endpoint or allow only approved public endpoint source networks.")]
+    return [_gap(line)] if unresolved else []
+
+
+def _lambda_url(data: dict, mask: dict, line: int) -> list[Finding]:
+    auth = _value(data, mask, "authorization_type")
+    if auth == "NONE":
+        return [_finding("TF-LAMBDA-URL-NO-IAM-AUTH", "medium", line,
+                         "The planned Lambda function URL does not use IAM request authentication.",
+                         "Use AWS_IAM unless unauthenticated access is intentional and the resource policy is reviewed.")]
+    return [] if auth == "AWS_IAM" else [_gap(line)]
+
+
 def _actions(change: dict) -> tuple[str, ...]:
     actions = change.get("actions")
     if not isinstance(actions, list) or not 1 <= len(actions) <= 2 or any(
@@ -258,6 +370,14 @@ def _check_change(resource: dict, line: int) -> list[Finding]:
         return _security_group(kind, data, mask, line)
     if kind in _S3_BLOCK:
         return _s3_block(data, mask, line)
+    if kind in _AWS_FLAGS:
+        return _aws_flags(kind, data, mask, line)
+    if kind == "aws_instance":
+        return _ec2_metadata(data, mask, line)
+    if kind == "aws_eks_cluster":
+        return _eks_endpoint(data, mask, line, creating="create" in actions)
+    if kind == "aws_lambda_function_url":
+        return _lambda_url(data, mask, line)
     return _s3_acl(kind, data, mask, line)
 
 

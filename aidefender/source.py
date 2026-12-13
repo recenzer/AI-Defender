@@ -3,10 +3,15 @@
 import ast
 from bisect import bisect_right
 from collections import Counter
+from itertools import zip_longest
 from pathlib import PurePosixPath
 import re
 
+from .framework_source import (
+    check_flask_assignment, check_framework_call, django_framework_findings, flask_boolean_override,
+)
 from .model import Finding
+from .route_review import express_route_review, python_route_review
 from .python_sql import scan_sql_scope, sql_constructor
 
 
@@ -23,7 +28,9 @@ _DESERIALIZERS = frozenset({
 })
 _BUILTINS = {"eval": "builtins.eval", "exec": "builtins.exec"}
 _CLIENT_CONSTRUCTORS = {
-    "flask.Flask": "@flask",
+    "flask.Flask": "@flask", "flask.app.Flask": "@flask",
+    "fastapi.FastAPI": "@asgi", "fastapi.applications.FastAPI": "@asgi",
+    "starlette.applications.Starlette": "@asgi",
     "httpx.AsyncClient": "@httpx", "httpx.Client": "@httpx",
     "requests.Session": "@requests", "requests.sessions.Session": "@requests",
     "ssl.SSLContext": "@ssl",
@@ -154,6 +161,9 @@ class _PythonScanner(ast.NodeVisitor):
             line=node.lineno, message=message, remediation=remediation,
         ))
 
+    def _framework_origin(self, node: ast.AST | None) -> str | None:
+        return _origin(node, self.names)
+
     def _visit_scope(self, body: list[ast.AST], arguments: ast.arguments | None = None, *, is_class=False):
         bindings = _Bindings()
         for item in body:
@@ -182,8 +192,11 @@ class _PythonScanner(ast.NodeVisitor):
                 self.findings.extend(scan_sql_scope(self.path, body, sql_context, arguments, sql_parent))
             except RecursionError:
                 pass
-            for item in body:
-                self.visit(item)
+            for item, following in zip_longest(body, body[1:]):
+                if flask_boolean_override(item, following):
+                    self.visit_Assign(item, check_flask=False)
+                else:
+                    self.visit(item)
         finally:
             self.names = inherited
             self.sql_names, self.sql_class_parent = inherited_sql, class_parent
@@ -252,6 +265,7 @@ class _PythonScanner(ast.NodeVisitor):
                       "Use safe_load and validate the resulting data against the expected schema.")
         if function:
             self._check_explicit_settings(node, function, argument)
+            check_framework_call(self._add, self._framework_origin, node, function)
         self.generic_visit(node)
 
     def _check_explicit_settings(self, node: ast.Call, function: str, argument: ast.AST | None) -> None:
@@ -287,7 +301,10 @@ class _PythonScanner(ast.NodeVisitor):
                       "This call picks a temporary path without creating the file atomically.",
                       "Create the file atomically with NamedTemporaryFile or mkstemp.")
 
-    def visit_Assign(self, node: ast.Assign) -> None:
+    def visit_Assign(self, node: ast.Assign, *, check_flask=True) -> None:
+        if check_flask:
+            for target in node.targets:
+                check_flask_assignment(self._add, self._framework_origin, target, node.value)
         for target in node.targets:
             name = _origin(target, self.names)
             if ((name == "@ssl.verify_mode" and _origin(node.value, self.names) == "ssl.CERT_NONE")
@@ -295,6 +312,11 @@ class _PythonScanner(ast.NodeVisitor):
                 or (name == "@requests.verify" and _literal_is(node.value, False))):
                 self._add(node, "SRC.TLS.VERIFICATION_DISABLED", "high", _TLS_MESSAGE, _TLS_REMEDIATION)
                 break
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            check_flask_assignment(self._add, self._framework_origin, node.target, node.value)
         self.generic_visit(node)
 
 
@@ -361,8 +383,10 @@ def _django_settings(path: str, tree: ast.Module) -> list[Finding]:
          "SRC.DJANGO.CSRF_COOKIE_INSECURE", "medium",
          "Django settings explicitly permit the CSRF cookie over HTTP.", "Use HTTPS and set CSRF_COOKIE_SECURE to True."),
     )
-    return [Finding(rule, severity, path, settings[name].lineno, message, remediation)
-            for name, unsafe, rule, severity, message, remediation in checks if unsafe]
+    findings = [Finding(rule, severity, path, settings[name].lineno, message, remediation)
+                for name, unsafe, rule, severity, message, remediation in checks if unsafe]
+    findings.extend(django_framework_findings(path, settings))
+    return findings
 
 
 _TOKEN = re.compile(
@@ -500,6 +524,8 @@ _JS_MODULES = {
     '"express-session"': "express-session", "'express-session'": "express-session",
 }
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
+_VITE_CONFIG_FILES = {f"vite.config.{extension}" for extension in ("js", "mjs", "cjs", "ts", "mts", "cts")}
+_NEXT_CONFIG_FILES = {"next.config.js", "next.config.mjs", "next.config.ts"}
 
 
 def _contains(values: list[str], pattern: list[str]) -> bool:
@@ -626,6 +652,139 @@ def _node_object_fields(values: list[str], start: int) -> tuple[dict[str, tuple[
     return None
 
 
+def _vite_define_config_import(values: list[str], start: int) -> set[str]:
+    opening = start + 1
+    if values[opening + 1:opening + 3] == [",", "{"]:
+        opening += 2
+    if values[opening:opening + 1] != ["{"]:
+        return set()
+    try:
+        closing = values.index("}", opening + 1)
+    except ValueError:
+        return set()
+    if values[closing + 1:closing + 2] != ["from"] or values[closing + 2:closing + 3] not in [
+        ['"vite"'], ["'vite'"],
+    ]:
+        return set()
+    aliases = set()
+    first = opening + 1
+    for stop in range(first, closing + 1):
+        if values[stop] not in {",", "}"}:
+            continue
+        binding = values[first:stop]
+        if binding == ["defineConfig"]:
+            aliases.add("defineConfig")
+        elif len(binding) == 3 and binding[:2] == ["defineConfig", "as"] and _IDENTIFIER.fullmatch(binding[2]):
+            aliases.add(binding[2])
+        first = stop + 1
+    return aliases
+
+
+def _node_export_fields(
+    name: str, tokens: list[tuple[str, int]], values: list[str], *, vite_wrapper: bool = False,
+) -> dict[str, tuple[int, int]]:
+    """Recognize a module-level export with a single, inline object as its value."""
+    aliases = set()
+    exports = []
+    closers = {"[": "]", "(": ")", "{": "}"}
+    stack = []
+    esm_file = not name.endswith((".cjs", ".cts"))
+    commonjs_file = not name.endswith((".mjs", ".mts"))
+    for index, value in enumerate(values):
+        if value in {'"', "'", "`"} or value.startswith("`") and "${" in value:
+            # Interpolation can nest other template strings, which this lexer does not parse.
+            return {}
+        if not stack:
+            if vite_wrapper and value == "import":
+                aliases.update(_vite_define_config_import(values, index))
+            elif esm_file and value == "export" and values[index + 1:index + 2] == ["default"]:
+                exports.append((index + 2, True))
+            elif commonjs_file and value == "module" and values[index + 1:index + 4] == [".", "exports", "="] and (
+                index == 0 or values[index - 1] == ";"
+            ):
+                exports.append((index + 4, False))
+        if value in closers:
+            stack.append(closers[value])
+        elif value in closers.values() and (not stack or stack.pop() != value):
+            return {}
+    if stack or len(exports) != 1:
+        return {}
+    start, esm = exports[0]
+    if not esm and (values.count("module") != 1 or values.count("exports") != 1):
+        return {}
+    wrapped = esm and start < len(values) and values[start] in aliases and values[start + 1:start + 2] == ["("]
+    result = _node_object_fields(values, start + 2 if wrapped else start)
+    if not result:
+        return {}
+    fields, closing = result
+    stop = closing + 1
+    if wrapped:
+        if values[stop:stop + 1] == [","]:
+            stop += 1
+        if values[stop:stop + 1] != [")"]:
+            return {}
+        stop += 1
+    if (esm and name.endswith((".ts", ".mts")) and values[stop:stop + 1] == ["satisfies"]
+            and stop + 1 < len(values) and _IDENTIFIER.fullmatch(values[stop + 1])):
+        stop += 2
+    if stop == len(values) or values[stop] == ";":
+        return fields
+    if tokens[stop - 1][1] < tokens[stop][1] and values[stop] in {
+        "const", "let", "var", "export", "import", "function", "class",
+    }:
+        return fields
+    return {}
+
+
+def _node_literal_object(values: list[str], field: tuple[int, int] | None) -> dict[str, tuple[int, int]]:
+    if not field:
+        return {}
+    result = _node_object_fields(values, field[0] + 2)
+    return result[0] if result and result[1] == field[1] - 1 else {}
+
+
+def _vite_findings(path: str, name: str, tokens: list[tuple[str, int]], values: list[str]) -> list[Finding]:
+    fields = _node_export_fields(name, tokens, values, vite_wrapper=True)
+    server = _node_literal_object(values, fields.get("server"))
+    preview = _node_literal_object(values, fields.get("preview"))
+    fs = _node_literal_object(values, server.get("fs"))
+    findings = []
+
+    def report_literal(
+        option: tuple[int, int] | None, literal: list[str], rule: str, message: str, remediation: str,
+    ) -> None:
+        if option and values[option[0] + 2:option[1]] == literal:
+            findings.append(Finding(rule, "high", path, tokens[option[0]][1], message, remediation))
+
+    for section, options in (("server", server), ("preview", preview)):
+        report_literal(options.get("allowedHosts"), ["true"], "SRC.VITE.ALLOWED_HOSTS_ALL",
+                       f"Vite {section}.allowedHosts allows requests for any host.",
+                       f"Set {section}.allowedHosts to an explicit list of trusted hosts.")
+        report_literal(options.get("cors"), ["true"], "SRC.VITE.CORS_ALL_ORIGINS",
+                       f"Vite {section}.cors allows CORS requests from any origin.",
+                       f"Use a restrictive default CORS policy or set {section}.cors to list trusted origins.")
+    report_literal(fs.get("strict"), ["false"], "SRC.VITE.FS_STRICT_DISABLED",
+                   "Vite config disables file-serving allowlist enforcement.",
+                   "Enable server.fs.strict and limit server.fs.allow to directories the dev server needs.")
+    report_literal(fs.get("deny"), ["[", "]"], "SRC.VITE.FS_DENY_EMPTY",
+                   "Vite server.fs.deny replaces the built-in sensitive-file blocklist with an empty list.",
+                   "Remove server.fs.deny to use the built-in list, or include its patterns in a custom list.")
+    return findings
+
+
+def _next_findings(path: str, name: str, tokens: list[tuple[str, int]], values: list[str]) -> list[Finding]:
+    fields = _node_export_fields(name, tokens, values)
+    images = _node_literal_object(values, fields.get("images"))
+    local_ip = images.get("dangerouslyAllowLocalIP")
+    if local_ip and values[local_ip[0] + 2:local_ip[1]] == ["true"]:
+        return [Finding(
+            "SRC.NEXT.IMAGE_LOCAL_IP_ENABLED", "high", path, tokens[local_ip[0]][1],
+            "Next.js images.dangerouslyAllowLocalIP permits the built-in image optimizer to fetch from local IP addresses.",
+            "Remove images.dangerouslyAllowLocalIP or set it to false. Restrict allowed image sources with remotePatterns.",
+        )]
+    return []
+
+
 def _node_tls_option(values: list[str], start: int) -> int | None:
     result = _node_object_fields(values, start)
     option = result[0].get("rejectUnauthorized") if result else None
@@ -700,6 +859,11 @@ def _scan_tokens(path: str, text: str, language: str) -> list[Finding]:
     js_depth = 0
     if language == "js":
         node_modules = _node_bindings(values, tokens)
+        name = PurePosixPath(path.replace("\\", "/")).name
+        if name in _VITE_CONFIG_FILES:
+            findings.extend(_vite_findings(path, name, tokens, values))
+        elif name in _NEXT_CONFIG_FILES:
+            findings.extend(_next_findings(path, name, tokens, values))
     if language == "java":
         java_https = _contains(values, ["import", *_JAVA_HTTPS, ";"])
         apache_noop = any(_contains(values, ["import", *parts, ";"]) for parts in _JAVA_NOOP_TYPES)
@@ -801,17 +965,32 @@ def _scan_tokens(path: str, text: str, language: str) -> list[Finding]:
     return findings
 
 
-def scan_source(path: str, text: str) -> list[Finding]:
+def scan_source(path: str, text: str, *, report_gaps: bool = False, project_routes=None) -> list[Finding]:
     """Return high-signal findings without embedding source contents in the report."""
-    suffix = PurePosixPath(path.replace("\\", "/")).suffix.lower()
+    source_path = PurePosixPath(path.replace("\\", "/"))
+    suffix = source_path.suffix.lower()
     if suffix in {".py", ".pyw"}:
         try:
             tree = ast.parse(text, filename=path)
             scanner = _PythonScanner(path)
             scanner.visit(tree)
             scanner.findings.extend(_django_settings(path, tree))
-        except (SyntaxError, ValueError, RecursionError):
+            scanner.findings.extend(python_route_review(path, tree))
+            if project_routes is not None:
+                project_routes.add(path, tree, text)
+        except (SyntaxError, ValueError, RecursionError) as error:
+            if report_gaps:
+                # Parser diagnostics can include the original source line or a credential.
+                line = max(1, getattr(error, "lineno", None) or 1)
+                return [Finding("SCAN.INPUT.INCOMPLETE", "medium", path, line,
+                                "Python source could not be fully parsed or inspected.",
+                                "Check the syntax, Python version and nesting depth, then scan again.")]
             return []
         return scanner.findings
-    language = _LANGUAGES.get(suffix)
-    return _scan_tokens(path, text, language) if language else []
+    language = "js" if source_path.name in _VITE_CONFIG_FILES else _LANGUAGES.get(suffix)
+    if not language:
+        return []
+    findings = _scan_tokens(path, text, language)
+    if language == "js" and "express" in text and "findById" in text:
+        findings.extend(express_route_review(path, _tokens(text, "js")))
+    return findings

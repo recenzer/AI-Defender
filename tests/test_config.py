@@ -108,6 +108,59 @@ RUN --mount=type=cache,target=/tmp --security=insecure \\
         )
         self.assertFalse(scan_config("Dockerfile.dev", "FROM base AS a\nUSER root\nFROM base\nUSER 1000\n"))
 
+    def test_dockerfile_detects_literal_node_tls_environment_values(self):
+        text = "\n".join((
+            "FROM base AS build",
+            'ENV NAME="two words" NODE_TLS_REJECT_UNAUTHORIZED="0"',
+            "ENV NAME=ordinary \\",
+            "    NODE_TLS_REJECT_UNAUTHORIZED='0'",
+            "FROM base AS runtime",
+            "env NODE_TLS_REJECT_UNAUTHORIZED 0",
+        ))
+        self.assertEqual([(finding.rule, finding.severity, finding.line) for finding in scan_config("app.Dockerfile", text)],
+                         [("CFG-NODE-TLS-VERIFICATION-DISABLED", "high", line) for line in (2, 3, 6)])
+        alternative = "\n".join(("# escape=`", "FROM base", "ENV NAME=ordinary `", "    NODE_TLS_REJECT_UNAUTHORIZED=0"))
+        self.assertEqual([finding.line for finding in scan_config("Dockerfile", alternative)], [3])
+
+    def test_dockerfile_does_not_infer_tls_settings_from_commands_or_expansion(self):
+        text = """ENV NODE_TLS_REJECT_UNAUTHORIZED=0
+FROM base
+ARG NODE_TLS_REJECT_UNAUTHORIZED=0
+RUN echo NODE_TLS_REJECT_UNAUTHORIZED=0
+RUN <<'FIXTURE'
+ENV NODE_TLS_REJECT_UNAUTHORIZED=0
+FIXTURE
+ENV DESCRIPTION="NODE_TLS_REJECT_UNAUTHORIZED=0"
+ENV NODE_TLS_REJECT_UNAUTHORIZED=${TLS_CONFIG:-0}
+ENV NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_TLS_REJECT_UNAUTHORIZED=1
+ENV NODE_TLS_REJECT_UNAUTHORIZED 0 other-text
+ENV NODE_TLS_REJECT_UNAUTHORIZED=1
+"""
+        self.assertEqual(scan_config("Dockerfile.dev", text), [])
+
+    def test_php_ini_flags_explicit_global_url_aware_includes(self):
+        text = "[PHP]\nallow_url_fopen = yes\nallow_url_include = \"1\" ; fixture\n"
+        for path in ("php.ini", "conf/PHP.INI-PRODUCTION"):
+            with self.subTest(path=path):
+                result = scan_config(path, text)
+                self.assertEqual([(item.rule, item.severity, item.line) for item in result],
+                                 [("CFG-PHP-URL-INCLUDE-ENABLED", "high", 3)])
+        self.assertEqual(scan_config(".user.ini", text), [])
+
+    def test_php_ini_requires_both_literal_effective_global_values(self):
+        for text in (
+            "allow_url_include=On\n",
+            "allow_url_fopen=On\nallow_url_include=Off\n",
+            "allow_url_fopen=Off\nallow_url_include=On\n",
+            "allow_url_fopen=On\nallow_url_include=On\nallow_url_fopen=Off\n",
+            "allow_url_fopen=On\nallow_url_include=On\nallow_url_include=${FIXTURE}\n",
+            "allow_url_fopen=On\n[HOST=fixture.invalid]\nallow_url_include=On\n",
+            "allow_url_include=On\n[PATH=/fixture]\nallow_url_fopen=On\n",
+            "notes = \"multiple lines\nallow_url_fopen=On\nallow_url_include=On\n\"\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scan_config("php.ini", text), [])
+
     def test_sshd_checks_first_explicit_global_setting(self):
         text = """PermitRootLogin no
 PermitRootLogin yes

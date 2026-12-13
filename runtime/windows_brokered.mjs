@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { win32 } from 'node:path';
+import { performance } from 'node:perf_hooks';
 
 const routeId = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const forbiddenRouteByte = /[^a-z0-9_-]/u;
@@ -27,6 +28,7 @@ export function runWindowsBrokered({ launcher, executable, broker, timeoutMs, ar
       typeof broker?.get !== 'function') throw new Error('Invalid Windows brokered launch options');
 
   return new Promise((resolve) => {
+    const deadline = performance.now() + timeoutMs;
     const child = spawn(launcher, ['--stdio', '--timeout-ms', String(timeoutMs), executable, ...args], {
       cwd: win32.dirname(launcher), shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -38,12 +40,23 @@ export function runWindowsBrokered({ launcher, executable, broker, timeoutMs, ar
     let stopped = false;
     let timedOut = false;
     let cleanupTimer;
-    const timer = setTimeout(() => {
+    const timer = setTimeout(expire, Math.max(1, Math.ceil(deadline - performance.now())));
+
+    function expire() {
+      if (timedOut) return;
       timedOut = true;
+      clearTimeout(timer);
       cancel();
       // Let the native deadline stop its Job and delete the profile first.
       cleanupTimer = setTimeout(() => child.kill(), 5500);
-    }, timeoutMs);
+    }
+
+    function canExchange() {
+      if (stopped) return false;
+      if (performance.now() < deadline) return true;
+      expire();
+      return false;
+    }
 
     function cancel() {
       stopped = true;
@@ -53,9 +66,11 @@ export function runWindowsBrokered({ launcher, executable, broker, timeoutMs, ar
     }
 
     function respond(reply) {
-      if (stopped) return;
+      if (!canExchange()) return;
+      const message = JSON.stringify(reply) + '\n';
+      if (!canExchange()) return;
       request = reply.status;
-      child.stdin.end(JSON.stringify(reply) + '\n');
+      child.stdin.end(message);
     }
 
     child.stdin.on('error', () => cancel());
@@ -69,7 +84,7 @@ export function runWindowsBrokered({ launcher, executable, broker, timeoutMs, ar
         ? launcherStatus + chunk.toString('latin1') : null;
     });
     child.stdout.on('data', (chunk) => {
-      if (frameClosed || stopped) return;
+      if (frameClosed || !canExchange()) return;
       const newline = chunk.indexOf(10);
       const length = newline === -1 ? chunk.length : newline;
       const text = length + prefix.length <= 64 ? chunk.toString('latin1', 0, length) : null;
@@ -87,9 +102,12 @@ export function runWindowsBrokered({ launcher, executable, broker, timeoutMs, ar
           respond({ status: 'denied' });
           return;
         }
-        request = 'pending';
-        Promise.resolve().then(() => !stopped && broker.get({ route: prefix }, attempt.signal))
-          .then(safeReply)
+        Promise.resolve().then(() => {
+          if (!canExchange()) return;
+          request = 'pending';
+          return broker.get({ route: prefix }, attempt.signal);
+        })
+          .then((reply) => canExchange() && safeReply(reply))
           .then(respond, () => respond({ status: 'unavailable' }));
       }
     });

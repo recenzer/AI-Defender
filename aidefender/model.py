@@ -13,3 +13,13 @@ class Finding:
     line: int
     message: str
     remediation: str
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyFinding(Finding):
+    ecosystem: str
+    package: str
+    version: str
+    locations: tuple[str, ...] = ()
+    context: tuple[str, ...] = ()
+    fixed_versions: tuple[str, ...] = ()

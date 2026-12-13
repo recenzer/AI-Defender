@@ -1,0 +1,95 @@
+# Windows release verification
+
+Use a trusted checkout on Windows x64, CPython 3.12 x64 with Tk and pip, Git, and Node.js 24+. Run from the repository root in PowerShell. Python 3.11+ is sufficient for ordinary source scans. The specific build tools and Windows binaries here target CPython 3.12.
+
+## Build a local candidate
+
+Keep the tool environment outside the tracked sources. Install the pinned tools with a current pip that supports `--python`. If a reviewed wheelhouse is available, append `--no-index --find-links <directory>` to the installation command.
+
+```powershell
+python -I -m venv --without-pip .venv
+python -I -m pip --isolated --python .\.venv\Scripts\python.exe install --only-binary=:all: --require-hashes -r .\scripts\windows-requirements.txt
+.\.venv\Scripts\python.exe -B -X utf8 .\scripts\build_release.py --output .\dist\candidate
+```
+
+Check each exit code. Choose a new output directory for each build. The builder requires a clean tracked tree and reads the committed files from a Git archive. The result contains a source ZIP, a Windows ZIP with two launchers and their shared directory, a wheel, `REVISION.txt` and `SHA256SUMS.txt`. It never deploys, publishes or signs the files.
+
+## Verify the build
+
+Run the verifier using the host Python with pip. It executes binaries and tests from the archives, so use only a trusted local build of the checked-out revision. The adjacent checksums detect accidental changes. They cannot establish provenance on their own.
+
+```powershell
+python -I -B -X utf8 .\scripts\verify_release.py .\dist\candidate
+```
+
+The verifier extracts both ZIP files into a fresh temporary directory. It compares catalogs, exercises a Unicode project path with unsafe, corrected and incomplete inputs, checks the packaged JavaScript collector loads with no request, and verifies the release wheel. It installs the wheel in a separate environment using `--no-deps --no-index`. It replays the release fixtures through each packaged CLI with Python removed from PATH. Source tests and native GUI checks are separate gates.
+
+## Run the full local validation
+
+Set the following paths only to trusted local installations. The extra integration tests use temporary repositories, an offline npm project, local listeners, test keys, a read-only Windows security snapshot and a disposable AppContainer. A Windows desktop session is required for the Tk tests.
+
+```powershell
+$env:AIDEFENDER_TEST_TK = '1'
+$env:AIDEFENDER_TEST_PYTHON = (Get-Command python.exe).Source
+$env:AIDEFENDER_TEST_GIT = (Get-Command git.exe).Source
+$env:AIDEFENDER_TEST_NODE = (Get-Command node.exe).Source
+$env:AIDEFENDER_TEST_NPM_CLI = Join-Path (Split-Path -Parent $env:AIDEFENDER_TEST_NODE) 'node_modules\npm\bin\npm-cli.js'
+$env:AIDEFENDER_TEST_OPENSSL = 'C:\Program Files\Git\usr\bin\openssl.exe'
+$env:AIDEFENDER_TEST_SSHD = (Get-Command sshd.exe).Source
+$env:AIDEFENDER_TEST_SSH_KEYGEN = (Get-Command ssh-keygen.exe).Source
+$env:AIDEFENDER_TEST_WINDOWS_SNAPSHOT = '1'
+$env:AIDEFENDER_TEST_WINDOWS_APPCONTAINER = '1'
+python -B -X utf8 -m unittest discover -s tests
+python -B -X utf8 tests\verify_rules.py
+node --test 'tests/*.test.mjs'
+```
+
+The optional version-range tests require the `packaging` module in the test interpreter. Review all skips, including IPv6 if the host denies even the unisolated positive control. Report skipped checks separately. Open `AI-Defender.exe` from the extracted Windows ZIP and check a synthetic project, a corrected project, and the Site and Server form with local test doubles. Do not send test requests to real servers.
+
+## Verify the optional local preview
+
+The default candidate, its checksums and the built-in rule counts must remain independent of the optional tools. Use a separate Windows x64 checkout or output directory. With the verified build environment above, create a fresh local bundle and prepare its independent tools. Use `--from-directory` with the reviewed archives, binary and license instead of `--download` to build offline.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B -m PyInstaller --log-level WARN --workpath build\extended-preview --distpath dist\extended-preview scripts\windows.spec
+python -I -B scripts\prepare_tools.py --download --output dist\extended-preview\AI-Defender\tools
+python -I -B scripts\prepare_site_tools.py --from-directory C:\path\to\reviewed-site-tools --output dist\extended-preview\AI-Defender\tools\site
+.\dist\extended-preview\AI-Defender\aidefender-cli.exe tools --format json
+```
+
+The input directory for `prepare_site_tools.py` must contain the pinned `node.exe`, `aidefender-header-facts.exe`, both npm archives and the Node and Nuclei license files. The script checks sizes and SHA-256 against `aidefender/tool_files.py` and `scripts/prepare_site_tools.py`. The two npm archives come from the npm registry. The helper is built from `tools/sitefacts` with Go 1.27.5 on Windows x64 using `go build -mod=readonly -buildvcs=false -trimpath -ldflags "-s -w -buildid=" -o aidefender-header-facts.exe .`.
+
+Copy `scripts/PREVIEW.txt`, the application license and notice, and the Python and Tk licenses into the preview bundle. Keep both tool directories beside the local executable. The `tools` command checks the three project and CSP packages. Preparing the `tools/site` directory and starting a website check also verify the required website files. An absolute `AIDEFENDER_TOOLS_DIR` lets the Python suite use those same files. Set `AIDEFENDER_TEST_TK=1` to exercise the two tabs and report actions. The website integration test uses a captured response with the real local analyzers. The direct `http-snapshot --extended` command still needs Node.js 24+ on PATH.
+
+To include offline dependency checks, prepare `tools\osv` in the preview bundle and place a copy of the bundled help at `OSV-PREVIEW.txt`. The latter keeps the selected OSV checks visible if the tool directory goes missing.
+
+~~~powershell
+python -I -B scripts/prepare_osv.py --download --linux --output dist\extended-preview\AI-Defender\tools\osv
+Copy-Item -LiteralPath scripts\PREVIEW.txt -Destination dist\extended-preview\AI-Defender\OSV-PREVIEW.txt
+~~~
+
+Use `--from-directory` with the pinned binary, its license, and prepared database archives and metadata for offline builds. Use `--refresh-databases` only as a separate maintenance step with network access. No package manifests are sent during database preparation. The optional `--linux` pack adds Debian and Alpine OSV exports and a compact Ubuntu LTS archive derived from Canonical's official feed. For an offline build, use a previously prepared source directory with all selected archives. The Python suite can point `AIDEFENDER_TOOLS_DIR` to the prepared `tools` directory. The OSV integration tests create a synthetic database to check affected, corrected, stale and incomplete results.
+
+The local preview is for testing. Keep the application, Python and Tk licenses with it. See `tools/SOURCES.txt` and the separate tool licenses before considering redistribution. The release builder does not download the engines or put their binaries in a public archive.
+
+Ubuntu package inventories use a bounded, per-scan projection of the verified Canonical ZIP. Each temporary archive is limited to 2 MiB of advisory JSON and contains entries for the exact release and source package names in the input. Matching still runs through the pinned OSV-Scanner. Supported existing caches need no conversion. Exercise projection limits and partial results with `python -B -X utf8 -m unittest discover -s tests -p test_osv_scanner.py`. The real Linux-inventory fixtures also exercise native OSV matching against the prepared executables.
+
+## Release review checks
+
+The basic project scan includes read-only checks for supported archives, build output directories and selected application authorization patterns. Run `python -B -X utf8 -m unittest discover -s tests -p test_release_review.py -v` and `python -B -X utf8 tests/verify_rules.py` before bundling. With the optional tools prepared, also run the native local analyzer tests below.
+
+In the Windows app, check the project report at the default window size and at the minimum supported size. Confirm that package groups start collapsed, that the caption shows the available source and fix context, and that Repeat compares to the last complete report after a local fixture correction. Repeat with incomplete input and verify that the report does not mark inaccessible findings as resolved. Copying should preserve group details.
+
+### Prepare the offline GitHub Actions and image tools
+
+In a separate trusted directory, save the Windows x64 wheel from [zizmor 1.33.1 on PyPI](https://pypi.org/project/zizmor/1.33.1/#files) as `zizmor.whl` and the Windows x64 ZIP from [Trivy v0.77.0](https://github.com/aquasecurity/trivy/releases/tag/v0.77.0) as `trivy.zip`. Use the archive and executable hashes pinned in `scripts/prepare_local_analyzers.py` and `aidefender/tool_files.py`. Use your verified Trivy executable to fetch the public DB in a separate maintenance session with network access. The uncompressed DB uses about 2 GB.
+
+```powershell
+& 'C:\Reviewed\trivy.exe' --cache-dir 'C:\Reviewed\cache' image --download-db-only --db-repository mirror.gcr.io/aquasec/trivy-db:2 --skip-version-check --disable-telemetry
+python -I -B scripts/prepare_local_analyzers.py --source 'C:\Reviewed' --output dist\extended-preview\AI-Defender\tools
+Copy-Item -LiteralPath scripts\PREVIEW.txt -Destination dist\extended-preview\AI-Defender\LOCAL-ANALYZERS-PREVIEW.txt
+```
+
+Keep the tools and caches outside project-controlled paths. Use a fresh cache for refresh, then replace the bundle's `tools\trivy\cache\db` with the verified `cache\db` while the application is closed. Source CLI users opt in with `scan --local-analyzers`. The desktop and the bundled CLI auto-enable the analyzers when prepared. Trivy uses local archive input, offline scanning and an in-memory analysis cache. The Java lookup DB is separate and is not included in this preview. [Air-gap options](https://trivy.dev/docs/latest/guide/advanced/air-gap/)
+
+To run the native tests, set `AIDEFENDER_TOOLS_DIR` to the prepared `tools` directory and `AIDEFENDER_TEST_LOCAL_ANALYZERS=1`. Then run `python -B -X utf8 -m unittest discover -s tests -p test_local_analyzers.py -v`.

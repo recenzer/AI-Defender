@@ -1,0 +1,115 @@
+"""Locate only the reviewed optional tool versions outside the directory being scanned."""
+
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+
+from .fileio import is_link
+
+
+@dataclass(frozen=True)
+class ToolFile:
+    title: str
+    version: str
+    filename: str
+    size: int
+    sha256: str
+
+
+TOOLS = {
+    "ruff": ToolFile("Ruff", "0.17.7", "ruff.exe", 27_393_328,
+                     "10a72f4f2d9aea997866bbfa6e1f64301a408caccd1e1b8692b6cecd14995660"),
+    "hadolint": ToolFile("Hadolint", "2.16.1", "hadolint.exe", 87_470_592,
+                         "5a6143afe4def7cab2d0f7deb1038171ee16095c2a020df648fdb75d541301da"),
+    "csp": ToolFile("Google CSP Evaluator", "1.1.8", "csp_evaluator-1.1.8.tgz", 79_066,
+                    "2b4f2a30ed67a39908708c05ba559accbad0b5a6c0fa29f1761a641a342fd904"),
+}
+
+
+# The Windows site bundle is independent of the optional project analyzers.
+SITE_FILES = {
+    "node": ToolFile("Node.js", "24.19.0", "node.exe", 92_825_416,
+                     "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237"),
+    "headerfacts": ToolFile("Nuclei matchers", "3.11.1", "aidefender-header-facts.exe", 33_317_888,
+                            "fbfce9086852e400a6c2e86911044a4cfd1cd6a9d8198b1cbd9023dcef4f8d69"),
+    "mdn": ToolFile("MDN HTTP Observatory", "1.7.2", "mdn-http-observatory-1.7.2.tgz", 242_899,
+                    "538d00277f2a6a807d7bf9b22424702b669ddbd47ce6adc92a9b6ea236c73867"),
+    "structured": ToolFile("Structured Headers", "2.1.1", "structured-headers-2.1.1.tgz", 29_985,
+                           "7504e86640124ce4147b562cdeabba2d407317041679327112e6b0d081eb704d"),
+}
+
+
+OSV_FILE = ToolFile("OSV-Scanner", "2.7.1", "osv-scanner.exe", 59_462_656,
+                    "7121dcf420aefbbf89a7f0050c4d3094e079ff93afd334dfc96f16b02ec85800")
+LOCAL_FILES = {
+    "zizmor": ToolFile("zizmor", "1.33.1", "zizmor.exe", 37_292_544,
+                       "05216eb5936cd97e336b058af82459abf7696114f931960a189a8a9b4afa500e"),
+    "trivy": ToolFile("Trivy", "0.77.0", "trivy.exe", 180_930_048,
+                      "74620b113b62939febd6c6665a211edec41ad9692d5685ec19c474eef3c161a6"),
+}
+
+
+class ToolError(Exception):
+    """Report only fixed cause identifiers. Paths and tool output may contain secrets."""
+
+
+def tools_dir() -> Path:
+    if "AIDEFENDER_TOOLS_DIR" in os.environ:
+        return Path(os.environ["AIDEFENDER_TOOLS_DIR"])
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent / "tools"
+    return Path(__file__).resolve().parents[1] / "build" / "tools"
+
+
+def verified_tool(key: str) -> Path:
+    tool = {**TOOLS, **SITE_FILES, **LOCAL_FILES, "osv": OSV_FILE}[key]
+    if tool.filename.endswith(".exe") and sys.platform != "win32":
+        raise ToolError("platform")
+    base = tools_dir()
+    if key == "osv" or key in LOCAL_FILES:
+        base /= key
+    elif key in SITE_FILES:
+        base /= "site"
+    if not base.is_absolute() or ".." in base.parts or base.drive.startswith("\\\\"):
+        raise ToolError("untrusted")
+    path = base / tool.filename
+    try:
+        # Never search the input tree or PATH for third-party analyzers.
+        if any(is_link(parent.lstat()) for parent in path.parents):
+            raise ToolError("untrusted")
+        info = path.lstat()
+        if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size != tool.size:
+            raise ToolError("untrusted")
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ToolError("untrusted")
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != tool.sha256 or not os.path.samestat(info, path.lstat()):
+            raise ToolError("untrusted")
+    except FileNotFoundError:
+        raise ToolError("missing") from None
+    except (OSError, ValueError):
+        raise ToolError("untrusted") from None
+    return path
+
+
+def local_analyzers_prepared():
+    if getattr(sys, "frozen", False) and (Path(sys.executable).parent / "LOCAL-ANALYZERS-PREVIEW.txt").is_file():
+        return True
+    return any((tools_dir() / name).is_dir() for name in LOCAL_FILES)
+
+
+def tool_inventory(*, site=False):
+    inventory = []
+    files = {**SITE_FILES, "csp": TOOLS["csp"]} if site else TOOLS
+    for key, tool in files.items():
+        state = "verified"
+        try:
+            verified_tool(key)
+        except ToolError as error:
+            state = str(error)
+        inventory.append({"id": key, "name": tool.title, "version": tool.version, "status": state})
+    return inventory

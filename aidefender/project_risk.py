@@ -4,6 +4,7 @@ import json
 from pathlib import PurePosixPath
 import tomllib
 
+from .endpoints import remote_http
 from .model import Finding
 
 
@@ -18,6 +19,14 @@ def _finding(path: str, rule: str, severity: str, message: str, remediation: str
     # matching spelling belongs to the evaluated object.
     return Finding(rule=rule, severity=severity, path=path, line=1,
                    message=message, remediation=remediation)
+
+
+def _uninspected(path: str) -> Finding:
+    return _finding(
+        path, "AGENT.CONFIG.UNINSPECTED", "medium",
+        "This project agent configuration could not be inspected as a bounded, structured file.",
+        "Validate the file with the agent's tooling and review its permissions before trusting the project.",
+    )
 
 
 def _table(value: object) -> dict:
@@ -95,7 +104,61 @@ def _strip_jsonc(text: str) -> str:
     return "".join(chunks)
 
 
+def _flag(table: dict, key: str) -> bool:
+    value = table.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError("Malformed setting")
+    return value
+
+
+def _scan_mcp(path: str, config: dict) -> list[Finding]:
+    # Never resolve variables, run stdio commands or include URLs in reports.
+    vscode = PurePosixPath(path.replace("\\", "/").lower()).name == "mcp.json"
+    return _scan_mcp_servers(path, config.get("servers" if vscode else "mcpServers"))
+
+
+def _scan_mcp_servers(path: str, servers: object, *, codex: bool = False) -> list[Finding]:
+    found_http = incomplete = False
+    for spec in _table(servers).values():
+        try:
+            spec = _table(spec)
+            if codex:
+                if ("enabled" in spec and not _flag(spec, "enabled")) or "url" not in spec:
+                    continue
+            elif spec.get("type") not in ("http", "sse"):
+                if "url" in spec and spec.get("type") != "ws":
+                    raise ValueError("Unknown MCP transport")
+                continue
+            if remote_http(spec.get("url")):
+                found_http = True
+        except ValueError:
+            incomplete = True
+    findings = []
+    if found_http:
+        findings.append(_finding(
+            path, "AGENT.MCP.REMOTE_HTTP", "high",
+            "A remote MCP server is configured to use unencrypted HTTP.",
+            "Use a verified HTTPS endpoint for remote MCP traffic or keep the service on loopback.",
+        ))
+    if incomplete:
+        findings.append(_uninspected(path))
+    return findings
+
+
 def _scan_codex(path: str, config: dict) -> list[Finding]:
+    try:
+        findings = _scan_codex_access(path, config)
+    except ValueError:
+        findings = [_uninspected(path)]
+    if "mcp_servers" in config:
+        try:
+            findings.extend(_scan_mcp_servers(path, config["mcp_servers"], codex=True))
+        except ValueError:
+            findings.append(_uninspected(path))
+    return list(dict.fromkeys(findings))
+
+
+def _scan_codex_access(path: str, config: dict) -> list[Finding]:
     # Report explicit pairs in the same scope. Running policy can differ
     # because managed settings, user layers, and command-line flags apply.
     profiles = _table(config.get("profiles", {}))
@@ -139,6 +202,39 @@ def _scan_claude(path: str, config: dict) -> list[Finding]:
             "Replace the wildcard with narrowly scoped commands and keep sandbox restrictions enabled.",
         ))
 
+    if _flag(config, "enableAllProjectMcpServers"):
+        findings.append(_finding(
+            path, "AGENT.CLAUDE.MCP_AUTO_APPROVE", "medium",
+            "This file requests automatic approval of project MCP servers.",
+            "Review each project server and approve only the ones needed for this workspace.",
+        ))
+    fetch_all = {"WebFetch", "WebFetch(domain:*)"}
+    if allows & fetch_all and not prevents & (fetch_all | {"*"}):
+        findings.append(_finding(
+            path, "AGENT.CLAUDE.BROAD_WEB_FETCH", "medium",
+            "This file broadly preapproves web requests through Claude Code's WebFetch tool.",
+            "Limit WebFetch permissions to reviewed domains and ask before fetching from other hosts.",
+        ))
+    if _flag(sandbox, "enabled"):
+        network = _table(sandbox.get("network", {}))
+        if _flag(network, "allowAllUnixSockets"):
+            findings.append(_finding(
+                path, "AGENT.CLAUDE.ALL_UNIX_SOCKETS", "high",
+                "The sandbox configuration allows connections to every Unix socket.",
+                "Remove this exception and isolate access to privileged local services.",
+            ))
+        if _flag(sandbox, "enableWeakerNestedSandbox"):
+            findings.append(_finding(
+                path, "AGENT.CLAUDE.WEAKER_NESTED_SANDBOX", "medium",
+                "The nested Linux sandbox is configured to reuse the outer container's process information.",
+                "Keep the normal process isolation or review the isolation provided by the outer container.",
+            ))
+        if _flag(sandbox, "enableWeakerNetworkIsolation"):
+            findings.append(_finding(
+                path, "AGENT.CLAUDE.WEAKER_NETWORK_ISOLATION", "medium",
+                "The macOS sandbox configuration relaxes network isolation for the system trust service.",
+                "Remove the exception unless a reviewed TLS proxy configuration requires it.",
+            ))
     if config.get("disableAllHooks") is not True:
         hooks = _table(config.get("hooks", {}))
         startup = _list(hooks.get("SessionStart", []))
@@ -170,11 +266,15 @@ def _scan_opencode(path: str, config: dict) -> list[Finding]:
             broad_effect = effect
     if broad_effect != "allow":
         return []
+    broad_policy = None
     for entry in _list(config.get("policies", [])):
         policy = _table(entry)
+        effect = policy.get("effect")
         if (policy.get("action") in ("tool.use", "*") and policy.get("resource") in ("shell:*", "*")
-                and policy.get("effect") == "deny"):
-            return []
+                and effect in ("allow", "deny")):
+            broad_policy = effect
+    if broad_policy == "deny":
+        return []
     return [_finding(
         path, "AGENT.OPENCODE.BROAD_SHELL", "high",
         "The OpenCode project explicitly allows shell commands by default in its ordered rules.",
@@ -191,6 +291,8 @@ def scan_project_risk(path: str, text: str) -> list[Finding]:
         check = _scan_claude
     elif file.name in _OPENCODE_SETTINGS:
         check = _scan_opencode
+    elif file.name == ".mcp.json" or (file.name == "mcp.json" and file.parent.name == ".vscode"):
+        check = _scan_mcp
     else:
         return []
 
@@ -201,13 +303,9 @@ def scan_project_risk(path: str, text: str) -> list[Finding]:
         if check is _scan_codex:
             settings = tomllib.loads(text)
         else:
-            if file.suffix == ".jsonc":
+            if file.suffix == ".jsonc" or (check is _scan_mcp and file.parent.name == ".vscode"):
                 text = _strip_jsonc(text)
             settings = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
         return check(path, _table(settings))
     except (ValueError, RecursionError):
-        return [_finding(
-            path, "AGENT.CONFIG.UNINSPECTED", "medium",
-            "This project agent configuration could not be inspected as a bounded, structured file.",
-            "Validate the file with the agent's tooling and review its permissions before trusting the project.",
-        )]
+        return [_uninspected(path)]

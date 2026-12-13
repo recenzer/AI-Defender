@@ -87,6 +87,35 @@ class AdvisoryTest(unittest.TestCase):
         raw = advisory(affected=[entry("Debian:12", "fixture", ("1.2.0",))])
         self.assertEqual(match_advisories(packages, [raw])["matches"], [])
 
+    def test_pypi_project_names_are_validated_and_normalized_on_both_sides(self):
+        packages = inventory(
+            ("PyPI", "Friendly_Bard", "1.2.3"),
+            ("PyPI", "friendly-bard", "1.2.3"),
+            ("PyPI", "friendly-bard", "1.2.4"),
+            ("PyPI", "Q", "1.2.3"),
+            ("npm", "friendly_bard", "1.2.3"),
+        )
+        raw = advisory(affected=[entry("PyPI", "FrIeNdLy-._.-bArD"), entry("PyPI", "q"), entry("npm", "friendly-bard")])
+        report = match_advisories(packages, [raw])
+        self.assertEqual(report["packages_checked"], 4)
+        self.assertEqual([(row["ecosystem"], row["name"], row["version"]) for row in report["matches"]],
+                         [("PyPI", "friendly-bard", "1.2.3"), ("PyPI", "q", "1.2.3")])
+        self.assertEqual(report["coverage_gaps"], [])
+
+        wildcard = advisory(affected=[entry("PyPI", "*")])
+        self.assertEqual(match_advisories(packages, [wildcard])["matches"], report["matches"])
+
+    def test_invalid_pypi_project_names_are_rejected_without_echoing_them(self):
+        valid = inventory(("PyPI", "fixture", "1.2.3"))
+        for name in (".hidden", "trailing_", "a/b", "a b", "ſpecial"):
+            with self.subTest(name=name):
+                with self.assertRaises(AdvisoryDataError) as malformed_inventory:
+                    match_advisories(inventory(("PyPI", name, "1.2.3")), [])
+                with self.assertRaises(AdvisoryDataError) as malformed_advisory:
+                    match_advisories(valid, [advisory(affected=[entry("PyPI", name)])])
+                self.assertNotIn(name, str(malformed_inventory.exception))
+                self.assertNotIn(name, str(malformed_advisory.exception))
+
     def test_exact_match_and_range_gaps_can_coexist(self):
         packages = inventory(("npm", "fixture", "1.2.3"), ("npm", "fixture", "1.2.4"))
         raw = advisory(affected=[

@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, rmdirSync, unlinkSync, writeFileSync } from 'no
 import { request } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -126,10 +127,33 @@ test('a clock rollback does not reopen the ticket acceptance window', async (t) 
   assert.equal(db.prepare('SELECT count(*) AS n FROM outbox').get().n, 1);
 });
 
-test('a ticket expiring during execution produces no outbox entry', async (t) => {
-  let reads = 0;
-  const { submit, make, db } = fixture(t, { now: () => (reads++ === 0 ? 115 : 117) });
-  assert.equal(await submit(...make({ expires: 117 })), 'expired');
+test('a late successful enqueue preserves the completion time across restart and clock rollback', async (t) => {
+  const { db, make, restart, setTime, submit } = fixture(t);
+  const delayed = submit(...make());
+  assert.equal(db.prepare('SELECT floor FROM ticket_clock WHERE id = 1').get().floor, 115);
+  setTime(135);
+  assert.equal(await delayed, 'queued');
+  assert.equal(db.prepare('SELECT floor FROM ticket_clock WHERE id = 1').get().floor, 135);
+
+  restart();
+  setTime(120);
+  assert.equal(await submit(...make({ order: 6, expires: 125 })), 'unavailable');
+  assert.deepEqual(db.prepare('SELECT order_id FROM outbox').all().map(({ order_id }) => order_id), [5]);
+
+  setTime(136);
+  assert.equal(await submit(...make({ order: 6 })), 'queued');
+});
+
+test('a ticket expiring during execution preserves the completion time without queuing an effect', async (t) => {
+  const { db, make, restart, setTime, submit } = fixture(t);
+  const delayed = submit(...make({ expires: 125 }));
+  setTime(135);
+  assert.equal(await delayed, 'expired');
+  assert.equal(db.prepare('SELECT floor FROM ticket_clock WHERE id = 1').get().floor, 135);
+
+  restart();
+  setTime(120);
+  assert.equal(await submit(...make({ order: 6, expires: 130 })), 'unavailable');
   assert.equal(db.prepare('SELECT count(*) AS n FROM outbox').get().n, 0);
 });
 
@@ -267,6 +291,59 @@ test('loopback HTTP route accepts only one bound, bodyless, signed operation', a
     }
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('one connection submits at most one bodyless operation while the first is pending', async (t) => {
+  for (const version of ['1.0', '1.1']) {
+    await t.test(`HTTP/${version}`, async (t) => {
+      const submitted = [];
+      let finish;
+      const result = new Promise((resolve) => { finish = resolve; });
+      let server;
+      let socket;
+      try {
+        server = await listenLocalGateway({
+          submit(ticket, proof) {
+            submitted.push([ticket, proof]);
+            return result;
+          },
+        });
+        let received = 0;
+        const bothRequests = new Promise((resolve) => {
+          server.on('request', () => { if (++received === 2) resolve(); });
+        });
+        socket = createConnection({ host: '127.0.0.1', port: server.address().port });
+        socket.setTimeout(3000, () => socket.destroy(new Error('Loopback test timed out')));
+        await once(socket, 'connect');
+        let reply = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (text) => { reply += text; });
+        const closed = once(socket, 'close');
+        const post = (ticket) => [
+          `POST /notify HTTP/${version}`, 'Host: 127.0.0.1', 'Connection: keep-alive', 'Content-Length: 0',
+          `Authorization: Bearer ${ticket}`, 'Defender-Proof: fixture', '', '',
+        ].join('\r\n');
+        socket.write(post('first') + post('second'));
+        await Promise.race([bothRequests, closed.then(() => assert.fail('Connection closed before both test requests arrived'))]);
+        assert.deepEqual(submitted, [['first', 'fixture']]);
+        finish('queued');
+        await closed;
+        assert.match(reply, /^HTTP\/1\.[01] 202\b/u);
+
+        assert.deepEqual(await localPost(server, '/notify', {
+          Authorization: 'Bearer separate', 'Defender-Proof': 'fixture',
+        }), [202, { result: 'queued' }]);
+        assert.deepEqual(submitted, [['first', 'fixture'], ['separate', 'fixture']]);
+      } catch (error) {
+        if (['EACCES', 'EPERM'].includes(error.code)) t.skip('loopback unavailable');
+        else throw error;
+      } finally {
+        finish('queued');
+        socket?.destroy();
+        if (server) await new Promise((resolve) => server.close(resolve));
+      }
+    });
   }
 });
 

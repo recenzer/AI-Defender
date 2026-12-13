@@ -1,17 +1,26 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-defender-local"
-version = "0.18.0"
+version = "1.0.0"
 description = "Read-only local security checks and agent action policy"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
-license = {file = "LICENSE"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 
 [project.scripts]
 aidefender = "aidefender.cli:main"
 
+[project.gui-scripts]
+aidefender-desktop = "aidefender.desktop:main"
+
 [tool.setuptools]
-packages = ["aidefender"]
+packages = ["aidefender", "aidefender.runtime"]
+package-dir = {"aidefender.runtime" = "runtime"}
+
+[tool.setuptools.package-data]
+"aidefender.runtime" = ["*.mjs", "*.cs"]

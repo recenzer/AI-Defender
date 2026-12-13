@@ -71,6 +71,16 @@ class PolicyDiffTest(unittest.TestCase):
         self.assertEqual(broader[0]["excluding"], [])
         self.assertFalse(region_includes(broader[0], ".ENV.production"))
 
+    def test_credential_shaped_policy_rules_do_not_expose_values_in_diffs(self):
+        marker = "glpat-" + "Ac2_" * 5
+        blocked = policy(("read_file", [f"src/{marker}.txt", f"src/{marker}/**"]))
+        ordinary = policy(("read_file", ["src/ordinary.txt"]))
+        delta = compare_policies(blocked, ordinary)
+        self.assertEqual(delta["reduced"], [])
+        self.assertEqual([entry["witness"] for entry in delta["broadened"]], ["src/ordinary.txt"])
+        self.assertEqual(compare_policies(ordinary, blocked)["broadened"], [])
+        self.assertNotIn(marker, json.dumps(delta))
+
     def test_compare_actions_separately_and_preserve_case(self):
         earlier = policy(("read_file", ["SRC/a"]), ("write_file", ["old"]))
         later = policy(("read_file", ["src/a"]), ("list_directory", ["."]))
