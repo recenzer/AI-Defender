@@ -81,6 +81,22 @@ class GuardTest(unittest.TestCase):
                     self.assertEqual(self.ask(action, path, rules=allow_all).reason,
                                      "sensitive_path")
 
+    def test_credential_shaped_path_is_denied_before_the_operation(self):
+        marker = "npm_" + "Ac2" * 12
+        folder = self.root / "src" / marker
+        folder.mkdir()
+        (folder / "ordinary.txt").write_text("ordinary project data", encoding="utf-8")
+        rules = policy(("read_file", ["**"]), ("write_file", ["**"]), ("list_directory", ["**"]))
+        for action, path in (
+            ("read_file", f"src/{marker}/ordinary.txt"),
+            ("write_file", f"src/{marker}.txt"),
+            ("list_directory", f"src/{marker}"),
+        ):
+            with self.subTest(action=action):
+                self.assertEqual(asdict(self.ask(action, path, rules=rules)),
+                                 {"allowed": False, "reason": "sensitive_path"})
+        self.assertTrue(self.ask("read_file", "src/main.py", rules=rules).allowed)
+
     def test_recursive_scope_does_not_match_sibling_prefix(self):
         (self.root / "src-other").mkdir()
         (self.root / "src-other" / "main.py").write_text("print(2)", encoding="utf-8")

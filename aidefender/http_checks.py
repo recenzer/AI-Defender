@@ -28,6 +28,9 @@ _CSP_DIRECTIVES = frozenset({
     "script-src", "script-src-attr", "script-src-elem", "style-src", "style-src-attr",
     "style-src-elem", "worker-src", "upgrade-insecure-requests", "require-trusted-types-for",
 })
+_CSP_HASH_OR_NONCE = re.compile(r"'(?:nonce|sha256|sha384|sha512)-[a-z0-9+/_-]+={0,2}'", re.ASCII)
+_CSP_WHITESPACE = re.compile(r"[ \t]+")
+_CSP_ALL_HOSTS = frozenset({"*", "http:", "https:", "http://*", "https://*", "http://*:*", "https://*:*"})
 _Headers: TypeAlias = dict[str, list[tuple[int, str]]]
 
 
@@ -134,24 +137,74 @@ def _hsts(headers: _Headers, required: bool) -> list[Finding]:
     return findings
 
 
+def _script_permissions(policy: dict[str, set[str]]) -> dict[str, bool]:
+    """Return explicit CSP3 decisions. A missing directive chain is neutral."""
+    if "sandbox" in policy and "allow-scripts" not in policy["sandbox"]:
+        return dict.fromkeys(("eval", "element", "attribute", "wildcard"), False)
+
+    permissions = {}
+    scripts = policy.get("script-src", policy.get("default-src"))
+    if scripts is not None:
+        # CSP3 always uses script-src or its fallback for JS string evaluation.
+        permissions["eval"] = "'unsafe-eval'" in scripts
+    for kind, directive in (("element", "script-src-elem"), ("attribute", "script-src-attr")):
+        sources = policy.get(directive, scripts)
+        if sources is None:
+            continue
+        dynamic = "'strict-dynamic'" in sources
+        permissions[kind] = ("'unsafe-inline'" in sources and not dynamic
+                             and not any(_CSP_HASH_OR_NONCE.fullmatch(item) for item in sources))
+        if kind == "element":
+            permissions["wildcard"] = not dynamic and not sources.isdisjoint(_CSP_ALL_HOSTS)
+    return permissions
+
+
+def _script_findings(allowed: dict[str, int]) -> list[Finding]:
+    findings = []
+    if "eval" in allowed:
+        findings.append(_finding("HTTP-HTML-CSP-UNSAFE-EVAL", "medium", allowed["eval"],
+                                 "The enforcing CSP headers allow JavaScript string evaluation via 'unsafe-eval'.",
+                                 "Remove 'unsafe-eval' from the script policy and replace runtime code generation."))
+    inline = [allowed[name] for name in ("element", "attribute") if name in allowed]
+    if inline:
+        findings.append(_finding("HTTP-HTML-CSP-UNSAFE-INLINE", "medium", min(inline),
+                                 "The enforcing CSP headers allow unrestricted inline script blocks or event handlers.",
+                                 "Remove inline handlers and use nonces or hashes for approved script blocks."))
+    if "wildcard" in allowed:
+        findings.append(_finding("HTTP-HTML-CSP-SCRIPT-WILDCARD", "medium", allowed["wildcard"],
+                                 "The enforcing CSP headers allow script elements from arbitrary HTTPS hosts.",
+                                 "Replace script wildcards and broad schemes with trusted origins or a nonce-based policy."))
+    return findings
+
+
 def _html(headers: _Headers, block_embedding: bool) -> list[Finding]:
     findings = []
     known_policy = explicit_frames = restrictive_frames = False
-    for _, header in headers.get("content-security-policy", []):
+    allowed = {}
+    blocked = set()
+    for line, header in headers.get("content-security-policy", []):
         for policy in header.split(","):
-            seen = set()
+            directives = {}
             for entry in policy.split(";"):
-                parts = entry.split()
-                if not parts or parts[0].lower() in seen:
+                parts = _CSP_WHITESPACE.split(entry.strip(" \t"))
+                if not parts[0] or parts[0].lower() in directives:
                     continue
                 name = parts[0].lower()
-                seen.add(name)
+                directives[name] = {part.lower() for part in parts[1:]}
                 known_policy |= name in _CSP_DIRECTIVES
                 if name == "frame-ancestors" and parts[1:]:
                     explicit_frames = True
                     sources = set(parts[1:])
                     if not sources.intersection({"*", "http:", "https:"}):
                         restrictive_frames |= any(item in {"'none'", "'self'"} or "." in item for item in sources)
+            # Every enforcing policy must permit a behavior. Keep the line of
+            # the first explicit grant and intersect inline contexts separately.
+            for kind, permitted in _script_permissions(directives).items():
+                if permitted:
+                    allowed.setdefault(kind, line)
+                else:
+                    blocked.add(kind)
+    findings.extend(_script_findings({kind: line for kind, line in allowed.items() if kind not in blocked}))
     if not known_policy:
         findings.append(_finding("HTTP-HTML-CSP-OMISSION", "low", 1, "This HTML snapshot has no recognized enforcing Content Security Policy header.",
                                  "Configure a suitable enforcing CSP; a report-only header does not block content."))

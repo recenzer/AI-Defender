@@ -17,11 +17,16 @@ policy itself outside the authority of the program it governs.
 
 from __future__ import annotations
 
+from base64 import b64encode
+from hashlib import sha256
 import os
 import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+
+from .fileio import read_regular
+from .secrets import secret_matches
 
 
 _ACTIONS = frozenset({"read_file", "list_directory", "write_file"})
@@ -36,6 +41,11 @@ _MAX_PATH = 2048
 _MAX_PARTS = 64
 _MAX_RULES = 256
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_ROUTE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
+_SHA256 = re.compile(r"[a-f0-9]{64}\Z", re.ASCII)
+_MAX_SHARED_FILES = 32
+_MAX_SHARED_FILE_BYTES = 128 * 1024
+_MAX_SHARED_BYTES = 1024 * 1024
 
 Parts = tuple[str, ...]
 Rule = tuple[str, Parts, bool]
@@ -111,7 +121,7 @@ def _sensitive(parts: Parts) -> bool:
         name = part.casefold()
         if name in _CONTROL_PATHS or name == ".env" or name.startswith(".env."):
             return True
-        if name.endswith(_CONTROL_SUFFIXES):
+        if name.endswith(_CONTROL_SUFFIXES) or next(secret_matches(part), None) is not None:
             return True
     return False
 
@@ -187,3 +197,39 @@ def evaluate(policy: dict, request: dict, workspace: Path) -> Decision:
         return _inspect(action, root, parts, rules)
     except (OSError, RuntimeError, ValueError):
         return Decision(False, "path_unavailable")
+
+
+def prepare_read_snapshot(policy: dict, requests: object, workspace: Path) -> dict:
+    """Prepare verified text replies for an isolated process before it starts."""
+    if (type(requests) is not dict or set(requests) != {"version", "files"}
+            or type(requests["version"]) is not int or requests["version"] != 1
+            or type(requests["files"]) is not list or not 1 <= len(requests["files"]) <= _MAX_SHARED_FILES):
+        raise ValueError("invalid file sharing requests")
+    root = _workspace_root(workspace)
+    if root is None:
+        raise ValueError("workspace is unavailable")
+    seen = set()
+    files = []
+    remaining = _MAX_SHARED_BYTES
+    for item in requests["files"]:
+        if type(item) is not dict or set(item) != {"route", "path", "sha256"}:
+            raise ValueError("invalid file sharing request")
+        route, path, digest = item["route"], item["path"], item["sha256"]
+        if (type(route) is not str or _ROUTE_ID.fullmatch(route) is None or route in seen
+                or type(digest) is not str or _SHA256.fullmatch(digest) is None):
+            raise ValueError("invalid file sharing route or digest")
+        if not evaluate(policy, {"action": "read_file", "path": path}, root).allowed:
+            raise ValueError("file sharing request denied by policy")
+        source = root.joinpath(*path.split("/"))
+        info = source.lstat()
+        if info.st_nlink != 1:
+            raise ValueError("file sharing requires a single-link regular file")
+        body = read_regular(source, min(remaining, _MAX_SHARED_FILE_BYTES), info)
+        if sha256(body).hexdigest() != digest:
+            raise ValueError("file sharing digest mismatch")
+        if b"\x00" in body or next(secret_matches(body.decode("utf-8-sig")), None) is not None:
+            raise ValueError("file sharing requires UTF-8 text without recognizable credentials")
+        seen.add(route)
+        remaining -= len(body)
+        files.append({"route": route, "bodyBase64": b64encode(body).decode("ascii")})
+    return {"version": 1, "files": files}

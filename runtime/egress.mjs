@@ -2,6 +2,7 @@
 import { Resolver } from 'node:dns/promises';
 import { Agent, request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
+import { performance } from 'node:perf_hooks';
 import { checkServerIdentity } from 'node:tls';
 
 const routeId = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
@@ -89,6 +90,7 @@ function pinnedRequest(destination, signal, accept, receive, { ca, port = 443 } 
       agent.destroy();
       resolve(result);
     };
+    const connectionFailed = () => finish({ status: 'connection_failed' });
     const req = httpsRequest({
       hostname: destination.address, family: 4, port, path: destination.path, method: 'GET', agent, signal,
       servername: destination.addressName, rejectUnauthorized: true, minVersion: 'TLSv1.2', ca,
@@ -100,12 +102,18 @@ function pinnedRequest(destination, signal, accept, receive, { ca, port = 443 } 
       if (res.socket.remoteAddress !== destination.address) return finish({ status: 'destination_denied' });
       if (status >= 300 && status < 400) return finish({ status: 'redirect_denied' });
       if (status < 200 || status >= 300) return finish({ status: 'upstream_rejected' });
-      res.once('error', () => finish({ status: 'connection_failed' }));
-      res.once('aborted', () => finish({ status: 'connection_failed' }));
+      res.once('error', connectionFailed);
+      res.once('aborted', connectionFailed);
       receive(res, finish, () => settled);
     });
     req.maxHeadersCount = 0; // Bound bytes in the parser, without silently dropping field lines.
-    req.once('error', () => finish({ status: 'connection_failed' }));
+    req.once('error', connectionFailed);
+    req.once('close', connectionFailed);
+    req.once('upgrade', (_res, socket) => {
+      // Node detaches upgraded sockets from the HTTP agent.
+      socket.destroy();
+      finish({ status: 'upstream_rejected' });
+    });
     req.end();
   });
 }
@@ -133,7 +141,17 @@ export function pinnedObserve(destination, signal, options) {
   const accept = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8';
   return pinnedRequest(destination, signal, accept, (res, finish) => {
     if (res.rawHeaders.length > 512) return finish({ status: 'response_too_large' });
-    return finish({ status: 'ok', code: res.statusCode, rawHeaders: res.rawHeaders });
+    const metadata = {};
+    if (options?.includeTransport) {
+      // Only the active HTTPS connection. No retry, version negotiation probe or certificate export.
+      const protocol = res.socket.getProtocol();
+      const until = Date.parse(res.socket.getPeerCertificate()?.valid_to ?? '');
+      metadata.transport = {
+        protocol: ['TLSv1.2', 'TLSv1.3'].includes(protocol) ? protocol : null,
+        expires: Number.isFinite(until) ? Math.floor(until / 1000) : null,
+      };
+    }
+    return finish({ status: 'ok', code: res.statusCode, rawHeaders: res.rawHeaders, ...metadata });
   }, options);
 }
 
@@ -155,21 +173,28 @@ function routedRequest(policy, lookup, transport) {
     if (active >= maxActive) return { status: 'busy' };
     active++;
     const controller = new AbortController();
+    const deadline = performance.now() + route.timeoutMs;
     const timer = setTimeout(() => controller.abort(), route.timeoutMs);
+    const expired = () => {
+      // Promise continuations can run before a due timer callback.
+      if (!controller.signal.aborted && performance.now() >= deadline) controller.abort();
+      return controller.signal.aborted || cancellation?.aborted === true;
+    };
     try {
       const signal = cancellation ? AbortSignal.any([controller.signal, cancellation]) : controller.signal;
-      if (signal.aborted) return { status: 'deadline' };
+      if (expired()) return { status: 'deadline' };
       let addresses;
       try { addresses = await lookup(route.addressName, signal, route.timeoutMs); } catch {
-        return { status: signal.aborted ? 'deadline' : 'dns_failed' };
+        return { status: expired() ? 'deadline' : 'dns_failed' };
       }
-      if (signal.aborted) return { status: 'deadline' };
+      if (expired()) return { status: 'deadline' };
       if (!Array.isArray(addresses) || !addresses.length || addresses.length > 16 ||
           !addresses.every((address) => validDestination(address, blocked))) return { status: 'destination_denied' };
+      if (expired()) return { status: 'deadline' };
       const reply = await transport(Object.freeze({ ...route, address: addresses[0] }), signal);
-      return signal.aborted ? { status: 'deadline' } : reply;
+      return expired() ? { status: 'deadline' } : reply;
     } catch {
-      return { status: controller.signal.aborted || cancellation?.aborted ? 'deadline' : 'connection_failed' };
+      return { status: expired() ? 'deadline' : 'connection_failed' };
     } finally {
       clearTimeout(timer);
       active--;

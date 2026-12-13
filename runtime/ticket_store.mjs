@@ -71,7 +71,10 @@ export class TicketStore {
 
   // Called under the same BEGIN IMMEDIATE that either records the effect or blocks it.
   blockEnqueue(claims, start, current) {
-    if (!this.currentAt(current) || current < start || current >= claims.expires) return 'expired';
+    if (!this.currentAt(current) || current < start) return 'expired';
+    // Preserve the clock observed at completion even if the operation has expired.
+    this.#prune(current);
+    if (current >= claims.expires) return 'expired';
     if (this.seenRevoked.get(claims.scope, claims.nonce)) return 'revoked';
     return null;
   }

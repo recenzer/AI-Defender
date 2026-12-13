@@ -1,0 +1,51 @@
+name: AI-Defender security scan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: AI-Defender scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the project
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: project
+          persist-credentials: false
+
+      - name: Check out the scanner
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: recenzer/AI-Defender
+          ref: refs/tags/v1.0.0
+          path: scanner
+          persist-credentials: false
+
+      - name: Scan the project
+        shell: bash
+        working-directory: scanner
+        run: |
+          status=0
+          # Keep file paths and diagnostics out of GitHub logs.
+          python3 -I -B -c '
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
+          from aidefender.cli import main
+          raise SystemExit(10 + main())
+          ' scan "$GITHUB_WORKSPACE/project" --strict --fail-on high >/dev/null 2>&1 || status=$?
+          case "$status" in
+            10) printf '%s\n' 'No findings at high or critical severity.'; exit 0 ;;
+            11) printf '%s\n' '::error::High or critical finding. Run AI-Defender locally to see the file and fix.'; exit 1 ;;
+            12) printf '%s\n' '::error::Scan incomplete. Run AI-Defender locally to see what was skipped.' ;;
+            *) printf '%s\n' '::error::AI-Defender failed to run.' ;;
+          esac
+          exit 2

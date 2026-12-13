@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { collectSshContexts } from '../runtime/collect_ssh.mjs';
 import { createRelease, verifyRelease, withArtifactSnapshot } from '../runtime/release_manifest.mjs';
 import { signObservation, verifyObservation } from '../runtime/snapshot_attestation.mjs';
 
@@ -43,15 +44,34 @@ function fixture(t) {
   const original = { scheme: 'https', status: 204, require_hsts: true,
                      headers: [['Strict-Transport-Security', 'max-age=300']] };
   const trusted = write(evidence, 'http.json', original);
-  const run = (...options) => spawnSync(process.execPath, [cli, python, artifact, evidence, planPath,
-                                                 scope, String(revision), keyPath, ...options], { encoding: 'utf8' });
+  const runGate = (nodeOptions, options) => spawnSync(process.execPath, [
+    ...nodeOptions, cli, python, artifact, evidence, planPath, scope, String(revision), keyPath, ...options,
+  ], { encoding: 'utf8' });
+  const run = (...options) => runGate([], options);
   t.after(() => {
     for (const file of files) {
       try { unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     for (const dir of dirs) rmdirSync(dir);
   });
-  return { artifact, evidence, keys, write, track, app, original, trusted, run, home, planPath };
+  return { artifact, evidence, keys, write, track, app, original, trusted, run, runGate, home, planPath };
+}
+
+function cleanupFailurePreload(home, write, prefix) {
+  return write(home, 'cleanup-failure.cjs', `
+const fs = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const { basename } = require('node:path');
+const remove = fs.rmdirSync;
+fs.rmdirSync = (path, ...args) => {
+  remove(path, ...args);
+  if (basename(path).startsWith(${JSON.stringify(prefix)})) {
+    // Model a late cleanup failure without leaving the test snapshot on disk.
+    throw new Error('Synthetic snapshot cleanup failure');
+  }
+};
+syncBuiltinESMExports();
+`);
 }
 
 test('a changing original cannot alter the captured bytes or get an approval for new bytes', (t) => {
@@ -73,6 +93,14 @@ test('CLI emits a verified signature only after all trusted checks pass',
     assert.equal(pass.status, 0, pass.stderr);
     assert.equal(verifyRelease(artifact, JSON.parse(pass.stdout), scope, revision, keys.publicKey).verified, true);
 
+    const marker = 'npm_' + 'Vf2'.repeat(12);
+    const address = write(artifact, marker + '.txt', 'ordinary release fixture');
+    const blockedPath = run();
+    assert.equal(blockedPath.status, 1, blockedPath.stderr);
+    assert.equal(blockedPath.stdout, '');
+    assert.ok(!blockedPath.stderr.includes(marker));
+    unlinkSync(address);
+
     writeFileSync(app, 'token = "ghp_' + 'X'.repeat(36) + '"\n');
     const blocked = run();
     assert.equal(blocked.status, 1, blocked.stderr);
@@ -87,9 +115,35 @@ test('CLI emits a verified signature only after all trusted checks pass',
     assert.equal(incomplete.stdout, '');
   });
 
+test('a failed snapshot cleanup cannot publish a signature',
+  { skip: !python || !isAbsolute(python) ? 'set AIDEFENDER_TEST_PYTHON to a trusted absolute executable' : false }, (t) => {
+    const { run, runGate, home, write } = fixture(t);
+    const preload = cleanupFailurePreload(home, write, 'aidefender-promotion-');
+    const ordinary = run();
+    assert.equal(ordinary.status, 0, ordinary.stderr);
+    assert.ok(JSON.parse(ordinary.stdout).signature);
+
+    const failed = runGate(['--require', preload], []);
+    assert.equal(failed.status, 2, failed.stderr);
+    assert.equal(failed.stdout.length, 0);
+    assert.match(failed.stderr, /release assessment could not authorize signing/u);
+  });
+
 test('attested release requires fresh collector bytes for the exact target and artifact',
   { skip: !python || !isAbsolute(python) ? 'set AIDEFENDER_TEST_PYTHON to a trusted absolute executable' : false }, (t) => {
-    const { artifact, app, evidence, keys, run, write, original, trusted, home, planPath } = fixture(t);
+    const { artifact, app, evidence, keys, run, runGate, write, original, trusted, home, planPath } = fixture(t);
+    write(artifact, 'package-lock.json', { lockfileVersion: 3, packages: {
+      'node_modules/release-fixture': { version: '1.0.0' },
+    } });
+    const dependencyEvidence = JSON.stringify({
+      version: 1, source: 'https://api.osv.dev/v1/querybatch', started_at: Math.floor(Date.now() / 1000),
+      queries: [{ ecosystem: 'npm', name: 'release-fixture', version: '1.0.0', advisories: [] }],
+    });
+    const dependencyFile = write(evidence, 'dependencies.json', dependencyEvidence);
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    plan.checks.push({ id: 'release-deps', kind: 'advisories', file: 'dependencies.json',
+      sha256: createHash('sha256').update(dependencyEvidence).digest('hex') });
+    writeFileSync(planPath, JSON.stringify(plan));
     const collector = generateKeyPairSync('ed25519');
     const privatePath = write(home, 'collector-secret.pem', collector.privateKey.export({ type: 'pkcs8', format: 'pem' }));
     write(evidence, 'collector.pem', collector.publicKey.export({ type: 'spki', format: 'pem' }));
@@ -117,6 +171,21 @@ test('attested release requires fresh collector bytes for the exact target and a
     response = run('--attested', controls);
     assert.equal(response.status, 0, response.stderr);
     assert.equal(verifyRelease(artifact, JSON.parse(response.stdout), scope, revision, keys.publicKey).verified, true);
+
+    // Both modes must compare the exact dependency evidence bytes pinned in the plan.
+    writeFileSync(dependencyFile, dependencyEvidence + '\n');
+    for (const options of [[], ['--attested', controls]]) {
+      const changed = run(...options);
+      assert.equal(changed.status, 2, changed.stderr);
+      assert.equal(changed.stdout, '');
+      assert.match(changed.stderr, /dependency_evidence_digest_mismatch/u);
+    }
+    writeFileSync(dependencyFile, dependencyEvidence);
+
+    const preload = cleanupFailurePreload(home, write, 'aidefender-evidence-');
+    const cleanupFailed = runGate(['--require', preload], ['--attested', controls]);
+    assert.equal(cleanupFailed.status, 2, cleanupFailed.stderr);
+    assert.equal(cleanupFailed.stdout, '');
 
     write(evidence, 'control.json', { ...control, snapshots: [{ ...control.snapshots[0], target: 'web-two' }] });
     response = run('--attested', controls);
@@ -194,6 +263,18 @@ test('the actual local Windows policy can produce signed evidence for the releas
 const sshd = process.env.AIDEFENDER_TEST_SSHD;
 const keygen = process.env.AIDEFENDER_TEST_SSH_KEYGEN;
 const liveSsh = sshd && keygen && python && [sshd, keygen, python].every(isAbsolute);
+test('a fresh SSH collector rejects missing LogLevel', (t) => {
+  const { home, write } = fixture(t);
+  const config = write(home, 'sshd_config', 'PasswordAuthentication no\n');
+  const check = 'ssh-at-release';
+  const plan = { version: 1, checks: [{ id: check, kind: 'ssh-contexts',
+    platform: process.platform === 'win32' ? 'windows' : 'unix',
+    contexts: [{ id: 'one', user: 'fixture', host: '192.0.2.10', addr: '192.0.2.10', laddr: '192.0.2.1', lport: 22 }] }] };
+  const output = () => ({ status: 0, stdout: Buffer.from('passwordauthentication no\n'), stderr: Buffer.alloc(0) });
+  assert.throws(() => collectSshContexts(process.execPath, config, Buffer.from(JSON.stringify(plan)), check, output),
+    /OpenSSH did not report LogLevel/u);
+});
+
 test('real sshd test mode blocks a release when only one required Match context is unsafe',
   { skip: !liveSsh && 'Set AIDEFENDER_TEST_SSHD, AIDEFENDER_TEST_SSH_KEYGEN and AIDEFENDER_TEST_PYTHON' }, (t) => {
     const { artifact, evidence, keys, run, write, track, home, planPath } = fixture(t);
@@ -206,9 +287,10 @@ test('real sshd test mode blocks a release when only one required Match context 
     track(home, 'host.key.pub');
     const generated = spawnSync(keygen, ['-q', '-t', 'ed25519', '-N', '', '-f', hostKey], { encoding: 'utf8' });
     assert.equal(generated.status, 0, 'Fixture host key generation failed');
-    function configFile(unsafe) {
+    function configFile(unsafe, logLevel = 'INFO') {
       return write(home, 'sshd_config', [`HostKey "${hostKey.replaceAll('\\', '/')}"`, 'PasswordAuthentication no',
         'PermitEmptyPasswords no', 'PubkeyAuthentication yes', 'AuthenticationMethods any', 'DisableForwarding yes',
+        `LogLevel ${logLevel}`,
         ...(process.platform !== 'win32' ? ['KbdInteractiveAuthentication no'] : []),
         'KexAlgorithms curve25519-sha256', 'Ciphers chacha20-poly1305@openssh.com',
         'MACs hmac-sha2-256-etm@openssh.com', 'HostKeyAlgorithms ssh-ed25519', 'PubkeyAcceptedAlgorithms ssh-ed25519',
@@ -242,6 +324,7 @@ test('real sshd test mode blocks a release when only one required Match context 
     }
     const good = capture(configFile(false));
     assert.equal(good.bundle.contexts.length, 2);
+    for (const { settings } of good.bundle.contexts) assert.match(settings, /^loglevel info$/imu);
     const passed = run('--attested', controls);
     assert.equal(passed.status, 0, passed.stderr);
     assert.equal(verifyRelease(artifact, JSON.parse(passed.stdout), scope, revision, keys.publicKey).verified, true);
@@ -271,4 +354,10 @@ test('real sshd test mode blocks a release when only one required Match context 
     assert.equal(diagnostic.status, 1, diagnostic.stderr);
     assert.deepEqual(JSON.parse(diagnostic.stdout).findings.map(({ path, rule }) => [path, rule]),
       [['ssh-contexts/exception', 'SSH-SNAPSHOT-PASSWORD-ONLY']]);
+
+    const quiet = capture(configFile(false, 'QUIET'));
+    for (const { settings } of quiet.bundle.contexts) assert.match(settings, /^loglevel quiet$/imu);
+    const loggingBlocked = run('--attested', controls);
+    assert.equal(loggingBlocked.status, 1, loggingBlocked.stderr);
+    assert.equal(loggingBlocked.stdout, '');
   });

@@ -1,8 +1,11 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from aidefender.advisories import OSV_QUERY_MAX_AGE, OSV_QUERY_SOURCE
 from aidefender.promotion import evaluate_promotion
 
 
@@ -39,6 +42,19 @@ class ReleaseGate(unittest.TestCase):
         self.assertEqual(result["checks"][0]["issues"], 1)
         self.assertNotIn("ghp_", json.dumps(result))
 
+    def test_artifact_scan_blocks_a_credential_shaped_path_in_a_shipped_folder(self):
+        folder = self.artifact / "vendor"
+        folder.mkdir()
+        marker = "npm_" + "Bz8" * 12
+        asset = folder / (marker + ".bin")
+        asset.write_bytes(b"binary\0fixture")
+        result = self.assess(plan())
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["checks"][0]["issues"], 1)
+        self.assertNotIn(marker, json.dumps(result))
+        asset.rename(folder / "asset.bin")
+        self.assertEqual(self.assess(plan())["status"], "passed")
+
     def test_operator_snapshot_is_not_taken_from_the_candidate(self):
         passing = {"scheme": "https", "status": 204, "headers": [["Strict-Transport-Security", "max-age=600"]],
                    "require_hsts": True}
@@ -70,15 +86,46 @@ class ReleaseGate(unittest.TestCase):
         (self.artifact / "app.bin").write_bytes(b"blob\0")
         self.assertEqual(self.assess(plan())["status"], "incomplete")
 
-    def test_dependency_gate_requires_inventory_and_blocks_matched_versions(self):
-        declared = plan({"id": "dependencies", "kind": "advisories", "file": "osv.json"})
-        record = {"id": "TEST-2026-1", "modified": "2026-01-01T00:00:00Z", "affected": [
-            {"package": {"ecosystem": "npm", "name": "fixture"}, "versions": ["1.0.0"]},
-        ]}
-        store(self.evidence, "osv.json", [record])
-        self.assertEqual(self.assess(declared)["status"], "incomplete")
-        for version, status in (("1.0.0", "blocked"), ("2.0.0", "passed")):
-            with self.subTest(version=version):
-                store(self.artifact, "package-lock.json", {"lockfileVersion": 3,
-                    "packages": {"node_modules/fixture": {"name": "fixture", "version": version}}})
-                self.assertEqual(self.assess(declared)["status"], status)
+    def test_dependency_gate_requires_fresh_pinned_coverage_for_every_locked_package(self):
+        now = 1_800_000_000
+        first = {"ecosystem": "npm", "name": "first-fixture", "version": "1.0.0", "advisories": []}
+        second = {"ecosystem": "npm", "name": "second-fixture", "version": "2.0.0", "advisories": []}
+        snapshot = {"version": 1, "source": OSV_QUERY_SOURCE, "started_at": now, "queries": [first, second]}
+        advisory = {"id": "TEST-2026-1", "modified": "2026-01-01T00:00:00Z"}
+        fields = {"id": "dependencies", "kind": "advisories", "file": "osv.json"}
+
+        def verify(evidence, *, sha=None):
+            raw = json.dumps(evidence).encode("utf-8")
+            (self.evidence / "osv.json").write_bytes(raw)
+            check = {**fields, "sha256": sha if sha is not None else sha256(raw).hexdigest()}
+            with patch("aidefender.promotion.time", return_value=now):
+                result = self.assess(plan(check))
+            return result["checks"][1]["status"], result["checks"][1]["reason"]
+
+        with self.assertRaises(ValueError):
+            self.assess(plan(fields))
+        self.assertEqual(verify(snapshot), ("incomplete", "dependency_inputs_incomplete"))
+        store(self.artifact, "package-lock.json", {"lockfileVersion": 3, "packages": {
+            f"node_modules/{item['name']}": {"version": item["version"]} for item in (first, second)
+        }})
+        self.assertEqual(verify(snapshot), ("passed", "passed"))
+        self.assertEqual(verify(snapshot, sha="0" * 64), ("incomplete", "dependency_evidence_digest_mismatch"))
+        self.assertEqual(verify({**snapshot, "queries": [{**first, "advisories": [advisory]}, second]}),
+                         ("blocked", "dependency_advisory_matched"))
+
+        variants = {
+            "legacy advisory list": [advisory],
+            "missing package": {**snapshot, "queries": [first]},
+            "wrong version": {**snapshot, "queries": [first, {**second, "version": "2.0.1"}]},
+            "duplicate package": {**snapshot, "queries": [first, first]},
+            "unfinished response": {**snapshot, "queries": [first, {**second, "next_page_token": "fixture"}]},
+            "missing response": {**snapshot, "queries": [first, {k: v for k, v in second.items() if k != "advisories"}]},
+            "expired report": {**snapshot, "started_at": now - OSV_QUERY_MAX_AGE - 1},
+            "future report": {**snapshot, "started_at": now + 1},
+        }
+        for label, evidence in variants.items():
+            with self.subTest(label=label):
+                self.assertEqual(verify(evidence), ("incomplete", "dependency_coverage_incomplete"))
+
+        (self.artifact / "package-lock.json").rename(self.artifact / "npm-shrinkwrap.json")
+        self.assertEqual(verify(snapshot), ("incomplete", "dependency_inputs_incomplete"))

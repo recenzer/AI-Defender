@@ -7,6 +7,10 @@ const media = /^[a-z0-9][a-z0-9.+_-]*\/[a-z0-9][a-z0-9.+_-]*$/u;
 const folded = /,[ \t]*[!#$%&'*+.^_`|~0-9A-Za-z-]+[ \t]*=/u;
 const unsafe = /[\u0000-\u0008\u000a-\u001f\u007f]/u;
 const html = new Set(['text/html', 'application/xhtml+xml']);
+const presence = new Set(['cross-origin-opener-policy', 'cross-origin-resource-policy', 'cross-origin-embedder-policy',
+  'permissions-policy', 'x-permitted-cross-domain-policies']);
+const siteFields = new Set(['cross-origin-opener-policy', 'cross-origin-resource-policy', 'cross-origin-embedder-policy',
+  'referrer-policy', 'permissions-policy', 'x-permitted-cross-domain-policies', 'x-dns-prefetch-control']);
 const retained = new Set(['strict-transport-security', 'content-type', 'content-security-policy', 'x-frame-options',
   'x-content-type-options', 'cache-control', 'access-control-allow-origin', 'access-control-allow-credentials']);
 const settings = ['version', 'route', 'status', 'media_type', 'require_hsts', 'block_embedding',
@@ -79,7 +83,7 @@ function selectedCookie(raw, names, seen, scopes) {
   return result.join('; ');
 }
 
-export async function collectHttpSnapshot(observer, policy) {
+export async function collectHttpSnapshot(observer, policy, { includePresence = false, site = false } = {}) {
   const expected = prepare(policy);
   const result = await observer.observe({ route: expected.route });
   if (result?.status !== 'ok' || result.code !== expected.status || !Array.isArray(result.rawHeaders) ||
@@ -98,6 +102,9 @@ export async function collectHttpSnapshot(observer, policy) {
     const lower = name.toLowerCase();
     if (lower === 'content-type') mediaTypes.push(trimOws(value.split(';', 1)[0]).toLowerCase());
     if (retained.has(lower)) headers.push([name, value]);
+    else if (site && siteFields.has(lower)) headers.push([name, value]);
+    else if (site && lower === 'content-security-policy-report-only' && trimOws(value)) headers.push([name, 'present']);
+    else if (includePresence && presence.has(lower) && trimOws(value)) headers.push([name, 'present']);
     else if (lower === 'set-cookie' && expected.names.size) {
       const projected = selectedCookie(value, expected.names, seen, scopes);
       if (projected?.length > 8192) throw new Error('Projected cookie field is too long');
@@ -109,8 +116,17 @@ export async function collectHttpSnapshot(observer, policy) {
   if (!mediaMatches || (expected.require_cookie_fields && seen.size !== expected.names.size)) {
     throw new Error('Expected HTTP representation was not observed');
   }
-  return { scheme: 'https', status: result.code, headers, session_cookie_names: [...expected.names],
+  const capture = { scheme: 'https', status: result.code, headers, session_cookie_names: [...expected.names],
     require_hsts: expected.require_hsts, block_embedding: expected.block_embedding };
+  if (site) {
+    const { protocol, expires } = result.transport ?? {};
+    const transport = {
+      protocol: ['TLSv1.2', 'TLSv1.3'].includes(protocol) ? protocol : null,
+      expires: Number.isSafeInteger(expires) && expires > 0 ? expires : null,
+    };
+    return { capture, transport };
+  }
+  return capture;
 }
 
 export async function signHttpSnapshot({ context, check, target, key, observer, policy }, now = nowSeconds) {

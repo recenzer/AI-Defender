@@ -1,202 +1,838 @@
-"""Folder picker and localized report for the existing read-only scanner."""
+"""Native Windows interface for read-only project and server checks."""
 
-from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
 from threading import Thread
+from time import monotonic
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, font, ttk
 
 from . import __version__
-from .model import SEVERITY
-from .scan import Scan, scan_project
+from .app_icon import shield_png
+from .osv_scanner import prepared as osv_prepared
+from .guidance_ru import _LEVEL, _SERVER_ISSUES
+from .nuclei_report import read_report, summarize
+from .reports import ReportGroup, _report_site, _SECTIONS, _report, _report_server, _server_label, _show_path
+from .scan import scan_project
+from .scan_diff import comparison
+from .server_check import check_site, ServerTarget, check_server, selected_target, validate_identity_file
+from .tool_files import local_analyzers_prepared, tools_dir
+from .tool_reports import TOOL_NAMES, _report_nuclei
 
 
-_LEVEL = {"critical": "Критично", "high": "Высокий риск", "medium": "Средний риск", "low": "Низкий риск"}
-_DETAILS = {
-    "secret.private-key": ("В файле есть данные в формате приватного ключа.", "Проверь, где используется ключ. Если он попал к посторонним, замени его."),
-    "secret.github-token": ("В файле есть данные в формате токена GitHub.", "Если токен действующий, проверь, куда он мог попасть, и замени его при утечке."),
-    "secret.slack-token": ("В файле есть данные в формате токена Slack.", "Если токен действующий, проверь, куда он мог попасть, и замени его при утечке."),
-    "SRC.C.UNBOUNDED_READ": ("Вызов gets не ограничивает размер ввода.", "Используй чтение с ограничением размера и обрабатывай обрезанный ввод."),
-    "SRC.PY.DYNAMIC_CODE": ("Python выполняет код из значения, которое сканер не распознал как постоянное.", "Замени eval или exec явной обработкой данных или разрешённых команд."),
-    "SRC.PY.UNSAFE_DESERIALIZE": ("Этот способ десериализации опасен для входных данных из недоверенного источника.", "Используй формат данных и проверяй структуру после чтения."),
-    "SRC.PY.UNSAFE_YAML": ("Загрузчик YAML допускает создание произвольных объектов.", "Используй safe_load и проверяй структуру данных."),
-    "SRC.PY.SHELL": ("Команда запускается через командную оболочку.", "Передавай аргументы списком непосредственно выбранной программе."),
-    "SRC.PY.INTERACTIVE_DEBUG": ("Включён интерактивный отладчик Python.", "Используй отладчик только в изолированной среде разработки."),
-    "SRC.PY.TEMPFILE_RACE": ("Имя временного файла выбирается отдельно от его создания.", "Создавай временный файл атомарно через NamedTemporaryFile или mkstemp."),
-    "SRC.PY.HTTP_INPUT_IN_SQL": ("Ввод из HTTP-запроса попадает в текст SQL.", "Передавай значения отдельными параметрами SQL-запроса."),
-    "SRC.PY.ASGI_DEBUG": ("FastAPI или Starlette могут показывать детали ошибок посетителям.", "Отключи debug в средах, доступных внешним клиентам."),
-    "SRC.DJANGO.DEBUG": ("В Django включены подробные страницы ошибок.", "Установи DEBUG=False в настройках развёртывания."),
-    "SRC.DJANGO.WILDCARD_HOSTS": ("Django принимает любое имя хоста.", "Перечисли нужные хосты в ALLOWED_HOSTS или проверяй их доверенным middleware."),
-    "SRC.DJANGO.LITERAL_SECRET_KEY": ("Ключ подписи Django записан в исходнике.", "Загружай SECRET_KEY из защищённого окружения или хранилища секретов."),
-    "SRC.DJANGO.SESSION_COOKIE_INSECURE": ("Django разрешает передавать cookie сессии по HTTP.", "Включи HTTPS и установи SESSION_COOKIE_SECURE=True."),
-    "SRC.DJANGO.CSRF_COOKIE_INSECURE": ("Django разрешает передавать CSRF-cookie по HTTP.", "Включи HTTPS и установи CSRF_COOKIE_SECURE=True."),
-    "SRC.JS.SESSION_LITERAL_SECRET": ("Ключ подписи express-session записан в исходнике.", "Загружай ключ из защищённого окружения или хранилища секретов."),
-    "SRC.JS.SESSION_COOKIE_INSECURE": ("Express-session разрешает передавать cookie сессии по HTTP.", "Включи HTTPS и cookie.secure, проверь настройки прокси."),
-    "SRC.JS.SESSION_COOKIE_JS_READABLE": ("Express-session разрешает JavaScript читать cookie сессии.", "Включи cookie.httpOnly для идентификатора сессии."),
-    "CFG-DOTENV-PRODUCTION-DEBUG": ("В production-конфиге включён APP_DEBUG.", "Установи APP_DEBUG=false и обнови кэш конфигурации перед выпуском."),
-    "CFG-PHP-DISPLAY-ERRORS": ("В конфиге PHP включён вывод ошибок.", "Отключи display_errors для веб-запросов и храни подробности в защищённых логах."),
-    "CFG-PHP-SESSION-COOKIE-JS-READABLE": ("Конфиг PHP позволяет JavaScript читать cookie сессии.", "Для встроенных сессий PHP включи session.cookie_httponly."),
-    "SRC.TLS.VERIFICATION_DISABLED": ("Проверка TLS отключена или ослаблена.", "Включи проверку сертификата и имени сервера. При необходимости добавь доверенный CA."),
-    "CFG-COMPOSE-PRIVILEGED": ("Контейнеру Compose запросили расширенные права.", "Убери privileged и оставь только нужные разрешения."),
-    "CFG-COMPOSE-DOCKER-SOCKET": ("Сервису Compose открыт управляющий сокет Docker.", "Убери проброс сокета или вынеси нужную операцию в отдельный доверенный компонент."),
-    "CFG-COMPOSE-HOST-NAMESPACE": ("Сервис Compose делит пространство имён с хостом.", "Оставь сетевую, процессную и IPC-изоляцию там, где она нужна."),
-    "CFG-DOCKER-BUILD-UNSANDBOXED": ("Шаг сборки Docker отключает изоляцию.", "Используй стандартный режим сборки."),
-    "CFG-DOCKER-EXPLICIT-ROOT": ("Финальный этап Docker указывает запуск от root.", "Назначь отдельного пользователя и нужные разрешения на файлы."),
-    "CFG-KUBE-ESCALATION": ("Контейнер Kubernetes явно допускает повышение привилегий.", "Отключи allowPrivilegeEscalation, если приложению не требуется повышение прав."),
-    "CFG-KUBE-HOST-NAMESPACE": ("Под делит пространство имён с узлом Kubernetes.", "Оставь изоляцию пространств имён там, где она нужна."),
-    "CFG-KUBE-HOST-PATH": ("Под монтирует путь с узла Kubernetes.", "Используй отдельный том или проверь, какие файлы узла получает контейнер."),
-    "CFG-KUBE-PRIVILEGED": ("Контейнер Kubernetes запрашивает привилегированный режим.", "Оставь только нужные разрешения контейнера."),
-    "CFG-KUBE-SECCOMP-OFF": ("В конфиге Kubernetes отключён фильтр системных вызовов.", "Используй RuntimeDefault или подходящий профиль seccomp."),
-    "CFG-GHA-MUTABLE-ACTION": ("GitHub Actions ссылается на изменяемую версию действия.", "Закрепи проверенное действие по полному SHA коммита."),
-    "CFG-GHA-WRITE-ALL": ("Токену GitHub Actions выданы широкие права записи.", "Задай нужные разрешения для конкретных задач."),
-    "CFG-SSH-EMPTY-PASSWORD": ("SSH допускает пустые пароли.", "Установи PermitEmptyPasswords no и используй вход по ключу, где возможно."),
-    "CFG-SSH-ROOT-LOGIN": ("SSH разрешает прямой вход под root.", "Запрети прямой вход и используй отдельную учётную запись администратора."),
-    "CFG-SSH-STRICT-MODES-OFF": ("SSH пропускает проверку владельца и прав доступа к файлам.", "Включи StrictModes и проверь владельцев и права доступа."),
-    "AGENT.CLAUDE.BROAD_BASH": ("Claude Code заранее разрешены широкие команды Bash.", "Замени общее разрешение списком нужных команд."),
-    "AGENT.CLAUDE.BROAD_POWERSHELL": ("Claude Code заранее разрешены широкие команды PowerShell.", "Замени общее разрешение списком нужных команд."),
-    "AGENT.CLAUDE.STARTUP_COMMAND": ("Claude Code может запустить команду при старте сессии.", "Проверь команду и вызываемые скрипты перед запуском агента."),
-    "AGENT.CODEX.UNSANDBOXED_NO_APPROVAL": ("В настройках Codex совмещены полный доступ и запуск без подтверждений.", "Используй ограниченные права и подтверждение действий за их пределами."),
-    "AGENT.OPENCODE.BROAD_SHELL": ("OpenCode по умолчанию разрешены команды оболочки.", "Требуй подтверждение и добавь явные разрешения для нужных команд."),
-    "AGENT.CONFIG.UNINSPECTED": ("Не получилось разобрать настройки агента.", "Проверь конфиг средствами самого агента и затем повтори проверку."),
+_SSH_HELP = (
+    "В Termius открой карточку хоста. Возьми Username, Address и Port.\n\n"
+    "Порт 22    deploy@server.example.com\n"
+    "Другой порт    deploy@server.example.com:2222\n\n"
+    "Подойдёт и псевдоним из OpenSSH. "
+    "Для SSH и Docker нужен уже настроенный вход по ключу из PowerShell. "
+    "Если ключ в отдельном файле, выбери его на компьютере. Пароль здесь не нужен."
+)
+_DOCKER_HELP = (
+    "Проверяются до 24 работающих контейнеров на Linux. "
+    "Docker использует вход через SSH, даже если проверка настроек SSH отключена. "
+    "Если Docker не установлен, сними этот флажок."
+)
+_EXTENDED_HELP = (
+    "В проекте Ruff проверит Python, Hadolint проверит Dockerfile.\n\n"
+    "На сервере добавятся лимиты SSH, состояние контейнеров, журналы и память. "
+    "Дополнительных запросов к сайту нет. Анализаторы автоматически не скачиваются."
+)
+_INTRO = {
+    "site": (
+        "Проверка сайта", "Введи адрес и нажми Enter.",
+        "В одном отчёте будут настройки HTTPS, заголовки и политика безопасности страницы.",
+    ),
+    "project": (
+        "Что проверит AI-Defender", "Код проекта не запускается. Данные остаются на компьютере.",
+        "Код и настройки\nПроверим исходники, настройки веб-приложений, Docker и сборки.\n\n"
+        "Секреты и доступы\nПоищем случайно сохранённые ключи и слишком широкие права ИИ-агентов.\n\n"
+        "Результат\nДля каждого замечания покажем место, причину и способ исправления.",
+    ),
 }
+_BG, _INK, _MUTED, _BORDER, _ACCENT = "#F2F5FA", "#192940", "#495E75", "#CED8E6", "#1954C4"
+_SURFACE = "#FFFFFF"
+_FONT = ("Segoe UI", 10)
+_BOLD = ("Segoe UI", 10, "bold")
+_MAX_BLOCKS = 180
 
 
-def _show_path(path: str) -> str:
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in path)
+def _styles(root):
+    style = ttk.Style(root)
+    if "clam" in style.theme_names():
+        style.theme_use("clam")
+    style.configure(".", font=_FONT, background=_BG, foreground=_INK)
+    style.configure("TLabel", background=_BG, foreground=_INK)
+    style.configure("Brand.TLabel", font=("Segoe UI", 16, "bold"))
+    style.configure("Subtle.TLabel", foreground=_MUTED)
+    style.configure("Title.TLabel", font=("Segoe UI", 14, "bold"))
+    style.configure("TNotebook", background=_BG, bordercolor=_BORDER, lightcolor=_BORDER,
+                    darkcolor=_BORDER, borderwidth=0, tabmargins=0)
+    style.configure("TNotebook.Tab", padding=(18, 8), font=_BOLD, borderwidth=0)
+    style.map("TNotebook.Tab", padding=[("selected", (18, 8)), ("!selected", (18, 8))],
+              expand=[("selected", (0, 0, 0, 0))], bordercolor=[("selected", _BORDER), ("!selected", _BG)],
+              lightcolor=[("selected", _SURFACE), ("!selected", _BG)],
+              background=[("selected", _SURFACE), ("active", "#E0EAFD")],
+              foreground=[("disabled", "#7A899B"), ("selected", _ACCENT)])
+    style.configure("Panel.TFrame", background=_SURFACE)
+    for name in ("Panel.TLabel", "Panel.TCheckbutton"):
+        style.configure(name, background=_SURFACE, foreground=_INK)
+    style.map("Panel.TCheckbutton", background=[("active", _SURFACE)])
+    # Keep the native keyboard behavior with high-contrast, DPI-aware indicators.
+    size = max(16, round(root.winfo_fpixels("12p")))
+    icons = []
+    for edge, fill, selected in ((_MUTED, _SURFACE, False), (_ACCENT, _ACCENT, True),
+                                 (_BORDER, _BG, False), (_BORDER, _BORDER, True)):
+        icon = tk.PhotoImage(master=root, width=size + 5, height=size)
+        icon.put(edge, to=(0, 0, size, size))
+        icon.put(fill, to=(1, 1, size - 1, size - 1))
+        if selected:
+            for x in range(3, size - 2):
+                y = round(size * 0.67 - abs(x - size * 0.40))
+                icon.put("white", to=(x, max(1, y - 1), x + 1, y + 2))
+        icons.append(icon)
+    style.indicators = icons
+    style.element_create("Panel.Checkbutton.indicator", "image", icons[0],
+                         ("disabled", "selected", icons[3]), ("disabled", icons[2]), ("selected", icons[1]))
+    style.layout("Panel.TCheckbutton", [
+        ("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Panel.Checkbutton.indicator", {"side": "left", "sticky": ""}),
+            ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                ("Checkbutton.label", {"sticky": "nswe"}),
+            ]}),
+        ]}),
+    ])
+    style.configure("Top.TCheckbutton", background=_BG, foreground=_INK)
+    style.layout("Top.TCheckbutton", style.layout("Panel.TCheckbutton"))
+    style.map("Top.TCheckbutton", background=[("active", _BG)])
+    style.configure("Caption.TLabel", background=_SURFACE, foreground=_MUTED)
+    style.configure("Error.TLabel", background=_SURFACE, foreground="#A0232D")
+    style.configure("TEntry", padding=(8, 6), fieldbackground=_SURFACE, bordercolor=_BORDER,
+                    lightcolor=_BORDER, darkcolor=_BORDER)
+    style.map("TEntry", bordercolor=[("focus", _ACCENT)], fieldbackground=[("disabled", "#EDF2F7")])
+    style.configure("TButton", font=_BOLD, padding=(12, 7), background=_SURFACE, bordercolor=_BORDER,
+                    lightcolor=_SURFACE, darkcolor=_SURFACE, foreground=_INK)
+    style.map("TButton", background=[("disabled", "#EDF2F7"), ("active", "#E6EFFF")],
+              foreground=[("disabled", "#6F8096")])
+    style.configure("Accent.TButton", background=_ACCENT, foreground="white", lightcolor=_ACCENT,
+                    darkcolor=_ACCENT, bordercolor=_ACCENT)
+    style.map("Accent.TButton", background=[("disabled", "#D9E3F3"), ("pressed", "#113883"), ("active", "#12459E")],
+              foreground=[("disabled", "#556A85")], bordercolor=[("disabled", _BORDER)])
+    style.configure("Dependency.TButton", padding=(8, 4), anchor="w", foreground=_ACCENT)
+    style.configure("Hint.TButton", padding=(5, 2), foreground=_ACCENT, font=_FONT)
+    style.configure("Horizontal.TProgressbar", background=_ACCENT, troughcolor="#DCE5F2", thickness=5,
+                    borderwidth=0, lightcolor=_ACCENT, darkcolor=_ACCENT)
+    return style
 
 
-def _report(scan: Scan) -> tuple[str, str, str]:
-    levels = Counter(finding.severity for finding in scan.findings)
-    gaps = scan.errors + scan.unread_content + scan.unsupported_policies
-    title = "Проверка неполная" if gaps else ("Есть замечания" if scan.findings else "Замечаний по текущим правилам нет")
-    counts = [f"Проверено файлов: {scan.scanned}", f"Пропущено объектов: {scan.skipped}", f"Замечаний: {len(scan.findings)}"]
-    if levels:
-        counts.extend(f"{_LEVEL[level]}: {levels[level]}" for level in reversed(SEVERITY) if levels[level])
-    details = []
-    if gaps:
-        details.append(f"Не удалось прочитать или обойти: {scan.errors}. Неподдерживаемое содержимое: {scan.unread_content}. "
-                       f"Неразобранные конфиги агента: {scan.unsupported_policies}.")
-    for finding in scan.findings:
-        message, remediation = _DETAILS.get(finding.rule, (finding.message, finding.remediation))
-        details.append(f"{_LEVEL[finding.severity]} · {_show_path(finding.path)}:{finding.line}\n"
-                       f"{message}\nЧто проверить: {remediation}\n{finding.rule}")
-    if not details:
-        details.append("Проверены доступные сканеру исходники и конфиги. Для другого проекта выбери новую папку.")
-    return title, "  ·  ".join(counts), "\n\n".join(details)
+class _Tooltip:
+    def __init__(self, anchor, text, *hover_widgets):
+        self.anchor = anchor
+        self.text = text
+        self.timer = None
+        self.popup = None
+        for widget in (anchor, *hover_widgets):
+            widget.bind("<Enter>", self.schedule, add=True)
+            widget.bind("<Leave>", self.hide, add=True)
+        for event in ("<Escape>", "<FocusOut>", "<Unmap>"):
+            anchor.bind(event, self.hide, add=True)
+
+    def schedule(self, _event=None):
+        if self.timer is None and self.popup is None:
+            self.timer = self.anchor.after(400, self.show)
+
+    def show(self):
+        if self.timer is not None:
+            self.anchor.after_cancel(self.timer)
+            self.timer = None
+        if self.popup is not None or not self.anchor.winfo_viewable():
+            return
+        popup = tk.Toplevel(self.anchor)
+        self.popup = popup
+        popup.withdraw()
+        popup.overrideredirect(True)
+        outline = ttk.Frame(popup, borderwidth=1, relief="solid", padding=12)
+        outline.pack(fill="both", expand=True)
+        ttk.Label(outline, text=self.text, justify="left", wraplength=320).pack(anchor="w")
+        popup.update_idletasks()
+        x = self.anchor.winfo_rootx() + self.anchor.winfo_width() - popup.winfo_reqwidth()
+        y = self.anchor.winfo_rooty() + self.anchor.winfo_height() + 4
+        if y + popup.winfo_reqheight() > self.anchor.winfo_screenheight():
+            y = self.anchor.winfo_rooty() - popup.winfo_reqheight() - 4
+        x = min(x, self.anchor.winfo_screenwidth() - popup.winfo_reqwidth() - 8)
+        popup.geometry(f"+{max(0, x)}+{max(0, y)}")
+        popup.deiconify()
+
+    def hide(self, _event=None):
+        if self.timer is not None:
+            self.anchor.after_cancel(self.timer)
+            self.timer = None
+        if self.popup is not None:
+            self.popup.destroy()
+            self.popup = None
 
 
 class _Window:
     def __init__(self, root: tk.Tk):
         self.root = root
+        self.check_server_cve = osv_prepared()
         self.results = SimpleQueue()
+        self.history = {}
         self.clipboard_text = ""
+        self.last_folder = None
+        self.project_baseline = None
+        self.running = False
+        self.current = "project"
+        self.copy_timer = self.poll_timer = self.fit_timer = None
+        root.bind("<Destroy>", self._cancel_timers, add=True)
+        self.style = _styles(root)
+        packaged = bool(getattr(sys, "frozen", False) and tools_dir().is_dir())
+        self.extended = tk.BooleanVar(root, packaged)
+        self.using_extra = False
         root.title(f"AI-Defender {__version__}")
-        root.geometry("810x610")
-        root.minsize(480, 385)
+        self.icon = tk.PhotoImage(master=root, data=shield_png())
+        root.iconphoto(True, self.icon)
+        root.geometry(f"{min(920, root.winfo_screenwidth() - 40)}x{min(740, root.winfo_screenheight() - 90)}")
+        root.minsize(580, 510)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
-
-        body = ttk.Frame(root, padding=18)
+        body = self.body = ttk.Frame(root, padding=(20, 12, 20, 16))
         body.grid(sticky="nsew")
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(4, weight=1)
+        body.rowconfigure(6, weight=1)
+
         header = ttk.Frame(body)
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="Проверка проекта", font=("Segoe UI", 18, "bold")).grid(row=0, column=0, sticky="w")
-        self.choose = ttk.Button(header, text="Выбрать папку…", command=self.pick_folder, padding=(12, 8))
-        self.choose.grid(row=0, column=1, padx=(8, 0), sticky="e")
-        self.choose.focus_set()
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        header.columnconfigure(2, weight=1)
+        ttk.Label(header, image=self.icon).grid(row=0, column=0, padx=(0, 9))
+        ttk.Label(header, text="AI-Defender", style="Brand.TLabel").grid(row=0, column=1, sticky="w")
+        build_label = __version__
+        ttk.Label(header, text=build_label, style="Subtle.TLabel").grid(row=0, column=2, sticky="w", padx=10)
+        self.extra_option = ttk.Checkbutton(header, text="Расширенные проверки", style="Top.TCheckbutton",
+                                            variable=self.extended, command=self._mode_changed)
+        self.extra_option.grid(row=0, column=3, sticky="e")
+        self.extra_tooltip = _Tooltip(self.extra_option, _EXTENDED_HELP)
+        self.extra_option.bind("<F1>", lambda _: self.extra_tooltip.show())
+        self.report_actions = ttk.Menubutton(header, text="Отчёты")
+        self.report_menu = tk.Menu(self.report_actions, tearoff=False)
+        self.report_menu.add_command(label="Открыть файл Nuclei…", command=self.pick_report)
+        self.report_menu.add_command(label="Вставить вывод Nuclei", command=self.paste_report)
+        self.report_actions.configure(menu=self.report_menu)
+        self.report_actions.grid(row=0, column=4, sticky="e", padx=(8, 0))
 
-        self.path_label = ttk.Label(body, text="Выбери папку с исходным кодом.")
-        self.path_label.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        self.status = ttk.Label(body, text="Готов к проверке", font=("Segoe UI", 12, "bold"))
-        self.status.grid(row=2, column=0, sticky="ew", pady=(14, 4))
-        self.summary = ttk.Label(body)
-        self.summary.grid(row=3, column=0, sticky="ew")
+        self.tabs = ttk.Notebook(body)
+        self.tabs.grid(row=1, column=0, sticky="ew")
+        self.tabs.enable_traversal()
+        self.project = ttk.Frame(self.tabs, padding=14, style="Panel.TFrame")
+        self.site = ttk.Frame(self.tabs, padding=14, style="Panel.TFrame")
+        self.pages = {"project": self.project, "site": self.site}
+        self.tabs.add(self.site, text="Сайт и сервер", underline=0)
+        self.tabs.add(self.project, text="Проект", underline=0)
+        self._site_form()
+        self._project_form()
+        self.tabs.select(self.project)
+        self.tabs.bind("<<NotebookTabChanged>>", self._change_page)
 
-        panel = ttk.Frame(body)
-        panel.grid(row=4, column=0, sticky="nsew", pady=(10, 12))
+        self.path_font = font.Font(root=root, font=_FONT)
+        self.full_label = ""
+        self.path_label = ttk.Label(body, style="Subtle.TLabel", width=1, font=self.path_font)
+        self.path_label.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        title_line = ttk.Frame(body)
+        title_line.grid(row=3, column=0, sticky="ew", pady=(10, 2))
+        title_line.columnconfigure(0, weight=1)
+        self.status = ttk.Label(title_line, style="Title.TLabel", width=1)
+        self.status.grid(row=0, column=0, sticky="ew")
+        self.copy = ttk.Button(title_line, text="Скопировать отчёт", command=self.copy_report, state="disabled")
+        self.copy.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.summary = ttk.Label(body, style="Subtle.TLabel", width=1)
+        self.summary.grid(row=4, column=0, sticky="ew", pady=(2, 2))
+        self.progress = ttk.Progressbar(body, mode="indeterminate")
+        self.progress.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        self.progress.grid_remove()
+
+        panel = ttk.Frame(body, style="Panel.TFrame")
+        panel.grid(row=6, column=0, sticky="nsew", pady=(10, 0))
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(0, weight=1)
-        self.report = tk.Text(panel, wrap="word", padx=12, pady=10, font=("Segoe UI", 11),
-                              background="SystemWindow", foreground="SystemWindowText", state="disabled")
+        self.report = tk.Text(panel, width=1, height=3, wrap="word", padx=16, pady=10, font=("Segoe UI", 11),
+                              foreground=_INK, background=_SURFACE, selectbackground=_ACCENT, selectforeground="white",
+                              state="disabled", relief="flat", borderwidth=0, highlightthickness=1,
+                              highlightbackground=_BORDER, highlightcolor=_ACCENT, takefocus=True, spacing3=3)
         self.report.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(panel, orient="vertical", command=self.report.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.report.configure(yscrollcommand=scrollbar.set)
-
-        self.copy = ttk.Button(body, text="Скопировать отчёт", command=self.copy_report, state="disabled", padding=(12, 8))
-        self.copy.grid(row=5, column=0, sticky="e")
-        self.progress = ttk.Progressbar(body, mode="indeterminate", length=130)
-        self.progress.grid(row=5, column=0, sticky="w")
-        self.progress.grid_remove()
+        self._report_styles()
+        self.report.bind("<Tab>", lambda event: self._focus_neighbor(event, False))
+        self.report.bind("<Shift-Tab>", lambda event: self._focus_neighbor(event, True))
+        root.bind("<Control-o>", self._choose_shortcut)
+        root.bind("<F5>", self._repeat)
+        root.bind("<Escape>", lambda _: self._hide_tips())
         body.bind("<Configure>", self.wrap_labels)
+        self._change_page()
+
+    def _site_form(self):
+        self.site.columnconfigure(0, weight=1)
+        self.site_label = ttk.Label(self.site, text="Домен или HTTPS-адрес", style="Panel.TLabel")
+        self.site_label.grid(row=0, column=0, sticky="w")
+        self.site_value = tk.StringVar(self.root)
+        self.site_address = ttk.Entry(self.site, textvariable=self.site_value)
+        self.site_address.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        self.site_address.bind("<Return>", self.start_site)
+        self.site_button = ttk.Button(self.site, text="Проверить сайт", style="Accent.TButton", command=self.start_site)
+        self.site_button.grid(row=1, column=1, sticky="e", padx=(8, 0), pady=(5, 0))
+        self.include_remote = tk.BooleanVar(self.root)
+        self.remote_option = ttk.Checkbutton(self.site, text="Добавить SSH и Docker", variable=self.include_remote,
+                                             style="Panel.TCheckbutton", command=self._remote_changed)
+        self.remote_option.grid(row=2, column=0, columnspan=2, sticky="w", pady=(9, 0))
+        self.server = ttk.Frame(self.site, style="Panel.TFrame")
+        self.server.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self._server_form()
+        self.server.grid_remove()
+        self.site_value.trace_add("write", self._site_edited)
+
+    def _site_edited(self, *_):
+        if not self.running and self.current == "site":
+            self.history.pop("site", None)
+            self._display("", *_INTRO["site"], ready=False)
+            self._settings_changed()
+
+    def _remote_changed(self):
+        if self.include_remote.get():
+            self.server.grid()
+        else:
+            self.server.grid_remove()
+        self._site_edited()
+        self._change_page()
+
+    def start_site(self, _event=None):
+        if self.running or self.current != "site":
+            return "break"
+        if self.include_remote.get():
+            self.start_server()
+            return "break"
+        try:
+            target = selected_target(self.site_value.get(), "", web=True, ssh=False, docker=False)
+        except ValueError:
+            self._display("", "Проверь адрес", "Введи домен или конечный HTTPS-адрес. Например, example.org.",
+                          "", ready=False)
+            self.site_address.focus_set()
+        else:
+            self.start_check(_server_label(target), "Проверяю сайт…", self.scan_site, target.web,
+                             summary="Получаю страницу и проверяю заголовки…")
+        return "break"
+
+    def scan_site(self, url):
+        self.results.put(("done", _report_site(check_site(url))))
+
+    def _project_form(self):
+        form = self.project
+        form.columnconfigure(0, weight=1)
+        self.project_hint = ttk.Label(form, text="Папка с исходниками или файлами сборки",
+                                      style="Panel.TLabel", width=1)
+        self.project_hint.grid(row=0, column=0, sticky="ew")
+        self.again = ttk.Button(form, text="Перепроверить", command=self._repeat)
+        self.again.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.again.grid_remove()
+        self.choose = ttk.Button(form, text="Выбрать папку…", command=self.pick_folder, style="Accent.TButton")
+        self.choose.grid(row=0, column=2, sticky="e", padx=(8, 0))
+
+    def _mode_changed(self):
+        if self.running:
+            return
+        self.history.pop("project", None)
+        if self.include_remote.get():
+            self.history.pop("site", None)
+        self._change_page()
+
+    def _show_site(self):
+        if self.current != "site":
+            self.tabs.select(self.site)
+            self._change_page()
+
+    def paste_report(self):
+        if self.running:
+            return
+        self._show_site()
+        try:
+            content = self.root.clipboard_get()
+        except (tk.TclError, UnicodeError):
+            self.history.pop("site", None)
+            self._display("", "Буфер недоступен", "Скопируй текст отчёта или открой файл.", "", ready=False)
+            return
+        self.start_check("Вывод Nuclei из буфера", "Разбираю отчёт…", self.scan_report, content,
+                         summary="Группирую записи на компьютере…")
+
+    def pick_report(self):
+        if self.running:
+            return
+        selected = filedialog.askopenfilename(parent=self.root, title="Сохранённый отчёт Nuclei",
+                                               filetypes=(("Отчёты Nuclei", "*.txt *.log *.jsonl"), ("Все файлы", "*")))
+        if selected:
+            self.open_report(Path(selected))
+
+    def open_report(self, path: Path):
+        if self.running:
+            return
+        self._show_site()
+        self.start_check("Сохранённый отчёт Nuclei", "Разбираю отчёт…", self.scan_report, path,
+                         summary="Группирую записи на компьютере…")
+
+    def start_input(self, path: Path):
+        """Explorer can pass a project folder or a saved report to the executable."""
+        if path.suffix.lower() in {".txt", ".log", ".jsonl"}:
+            if str(path).startswith(("\\\\", "//")) or not path.is_dir():
+                self.open_report(path)
+                return
+        if self.current != "project":
+            self.tabs.select(self.project)
+            self._change_page()
+        self.start(path)
+
+    def scan_report(self, source):
+        try:
+            data = read_report(source) if isinstance(source, Path) else summarize(source)
+            result = _report_nuclei(data)
+        except Exception:
+            result = ("Разбор неполный", "Не удалось прочитать отчёт",
+                      "Проверь, что файл до 8 МиБ сохранён в UTF-8 или UTF-16 с меткой кодировки. Можно вставить текст.")
+        self.results.put(("done", result))
+
+    def _server_form(self):
+        self.server.columnconfigure(0, weight=1)
+        options = ttk.Frame(self.server, style="Panel.TFrame")
+        options.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.include_ssh = tk.BooleanVar(self.root, True)
+        self.include_docker = tk.BooleanVar(self.root, True)
+        self.options = []
+        for label, variable in (("SSH", self.include_ssh), ("Docker", self.include_docker)):
+            check = ttk.Checkbutton(options, text=label, variable=variable, style="Panel.TCheckbutton",
+                                    command=self._site_edited)
+            check.pack(side="left", padx=(0, 16))
+            self.options.append(check)
+        self.ssh_option, self.docker_option = self.options
+        self.docker_tooltip = _Tooltip(self.docker_option, _DOCKER_HELP)
+
+        caption = ttk.Frame(self.server, style="Panel.TFrame")
+        caption.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 3))
+        title = ttk.Label(caption, text="SSH-цель", style="Panel.TLabel")
+        title.pack(side="left")
+        help_button = ttk.Button(caption, text="Termius", style="Hint.TButton", width=8)
+        help_button.pack(side="left", padx=6)
+        self.ssh_tooltip = _Tooltip(help_button, _SSH_HELP, title)
+        help_button.configure(command=self.ssh_tooltip.show)
+
+        self.ssh_value = tk.StringVar(self.root)
+        self.ssh_target = ttk.Entry(self.server, textvariable=self.ssh_value)
+        self.ssh_target.grid(row=2, column=0, sticky="ew")
+        self.ssh_target.bind("<F1>", lambda _: self.ssh_tooltip.show())
+        self.ssh_target.bind("<Return>", self.start_site)
+        self.docker_option.bind("<F1>", lambda _: self.docker_tooltip.show())
+        self.ssh_value.trace_add("write", self._site_edited)
+
+        self.choose_key = ttk.Button(self.server, text="С ключом…", command=self.pick_ssh_key)
+        self.choose_key.grid(row=2, column=1, sticky="e", padx=(8, 0))
+        self.form_notice = ttk.Label(self.server, text="", style="Caption.TLabel", width=1)
+        self.form_notice.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.form_notice.grid_remove()
+
+    def _report_styles(self):
+        for name, color in {"high": "#B42330", "critical": "#911434", "medium": "#945000", "low": "#235693",
+                            "section": _INK, "good": "#136548", "warn": "#914915", "muted": _MUTED}.items():
+            self.report.tag_configure(name, font=("Segoe UI", 11, "bold"), foreground=color, spacing1=5, spacing3=5)
+        self.report.tag_configure("fix_label", font=("Segoe UI", 11, "bold"), foreground="#155E51", spacing1=3)
+        self.report.tag_configure("fix", foreground="#155E51", spacing1=3)
+        self.report.tag_configure("rule", font=("Consolas", 10), foreground=_MUTED, spacing1=2, spacing3=4)
+
+    @staticmethod
+    def _focus_neighbor(event, backwards):
+        widget = event.widget.tk_focusPrev() if backwards else event.widget.tk_focusNext()
+        widget.focus_set()
+        return "break"
 
     def wrap_labels(self, event):
-        for label in (self.path_label, self.summary):
-            label.configure(wraplength=max(200, event.width - 36))
+        width = event.width - 44
+        self._show_target(width)
+        self.summary.configure(wraplength=max(200, width))
+        self.status.configure(wraplength=max(210, width - 210))
+        self.form_notice.configure(wraplength=max(240, width - 32))
+        self.project_hint.configure(wraplength=max(140, width - 360))
+        self._fit_form()
+
+    def _show_target(self, width):
+        label = self.full_label
+        if label and self.path_font.measure(label) > width:
+            half = min(len(label) // 2, max(5, width // 16))
+            while half > 4 and self.path_font.measure(label[:half] + "…" + label[-half:]) > width:
+                half -= 1
+            label = label[:half] + "…" + label[-half:]
+        self.path_label.configure(text=label)
+
+    def _cancel_timers(self, event):
+        if event.widget is self.root:
+            for timer in (self.copy_timer, self.poll_timer, self.fit_timer):
+                if timer is not None:
+                    self.root.after_cancel(timer)
+
+    def _schedule_fit(self):
+        if self.fit_timer is None:
+            self.fit_timer = self.root.after_idle(self._fit_form)
+
+    def _fit_form(self):
+        self.fit_timer = None
+        form = self.pages[self.current]
+        self.tabs.configure(height=form.winfo_reqheight())
+
+    def _change_page(self, _event=None):
+        self.current = next((name for name, form in self.pages.items() if self.tabs.select() == str(form)), "project")
+        if self.current == "project" or self.include_remote.get():
+            self.extra_option.grid()
+        else:
+            self.extra_option.grid_remove()
+        self._hide_tips()
+        self._schedule_fit()
+        if self.running:
+            return
+        if self.current in self.history:
+            self._display(*self.history[self.current])
+        else:
+            self._display("", *_INTRO[self.current], ready=False)
+        (self.site_address if self.current == "site" else self.choose).focus_set()
+
+    def _hide_tips(self):
+        for tip in (self.ssh_tooltip, self.docker_tooltip, self.extra_tooltip):
+            tip.hide()
+
+    def _choose_shortcut(self, _event=None):
+        if not self.running:
+            self.tabs.select(self.project)
+            self._change_page()
+            self.pick_folder()
+        return "break"
+
+    def _repeat(self, _event=None):
+        if not self.running:
+            if self.current == "site":
+                self.start_site()
+            elif self.last_folder is None:
+                self.pick_folder()
+            else:
+                self.start(self.last_folder)
+        return "break"
+
+    def _notice(self, text, *, error=False):
+        self.form_notice.configure(text=text, style="Error.TLabel" if error else "Caption.TLabel")
+        if text:
+            self.form_notice.grid()
+        else:
+            self.form_notice.grid_remove()
+        self._schedule_fit()
+
+    def _settings_changed(self):
+        remote = self.include_remote.get() and (self.include_ssh.get() or self.include_docker.get())
+        for control in (self.ssh_target, self.choose_key):
+            control.state(["!disabled" if remote and not self.running else "disabled"])
+        self.site_button.configure(text="Проверить" if self.include_remote.get() else "Проверить сайт")
+        self.site_label.configure(text="Домен или HTTPS-адрес (можно оставить пустым)" if self.include_remote.get()
+                                  else "Домен или HTTPS-адрес")
+        self._notice("")
 
     def pick_folder(self):
+        if self.running:
+            return
         directory = filedialog.askdirectory(parent=self.root, title="Папка проекта", mustexist=True)
         if directory:
             self.start(Path(directory))
 
     def start(self, path: Path):
-        self.path_label.configure(text=_show_path(str(path)))
-        self.status.configure(text="Проверяю файлы…")
-        self.summary.configure(text="")
-        self.set_details("")
-        self.choose.state(["disabled"])
-        self.copy.state(["disabled"])
+        if self.running:
+            return
+        self.last_folder = path
+        self.again.grid()
+        self.project_hint.configure(text="Перепроверка сравнивает отчёты.")
+        self._schedule_fit()
+        self.start_check(_show_path(str(path)), "Проверяю файлы…", self.scan, path)
+
+    def read_server_target(self):
+        if self.running:
+            return None
+        address = self.site_value.get().strip()
+        ssh = self.include_ssh.get()
+        docker = self.include_docker.get()
+        if (ssh or docker) and not self.ssh_value.get().strip():
+            self._notice("Укажи SSH-цель из Termius, например deploy@server.example.com.", error=True)
+            self.ssh_target.focus_set()
+            return None
+        try:
+            target = selected_target(address, self.ssh_value.get(), web=bool(address), ssh=ssh, docker=docker)
+            if address and target.web is None:
+                raise ValueError("web_domain")
+        except ValueError as error:
+            reason = str(error)
+            widget, hint = {
+                "selection": (self.site_address, "Введи адрес сайта или выбери проверку SSH либо Docker."),
+                "ssh": (self.ssh_target, "Проверь логин, адрес и порт SSH. Формат указан в подсказке Termius."),
+                "web_domain": (self.site_address, "Укажи домен HTTPS-страницы. Для SSH по IP очисти поле сайта."),
+            }.get(reason, (self.site_address, "Укажи домен или HTTPS-адрес без логина, порта и параметров."))
+            self._notice(hint, error=True)
+            widget.focus_set()
+            return None
+        self._settings_changed()
+        return replace(target, extended=self.extended.get(), site_tools=True, check_cve=self.check_server_cve)
+
+    def start_server(self):
+        target = self.read_server_target()
+        if target is not None:
+            if target.include_web and not (target.include_ssh or target.include_docker):
+                self.start_check(_server_label(target), "Проверяю сайт…", self.scan_site, target.web,
+                                 summary="Получаю страницу и проверяю заголовки…")
+            else:
+                self.run_server(target)
+
+    def pick_ssh_key(self):
+        target = self.read_server_target()
+        if target is None or not (target.include_ssh or target.include_docker):
+            return
+        self._hide_tips()
+        selected = filedialog.askopenfilename(parent=self.root, title="Приватный SSH-ключ", filetypes=(("Все файлы", "*"),))
+        if not selected:
+            return
+        identity = Path(selected)
+        try:
+            validate_identity_file(identity)
+        except (OSError, ValueError):
+            self._notice(_SERVER_ISSUES["ssh_identity"], error=True)
+            self.choose_key.focus_set()
+            return
+        self.run_server(replace(target, identity_file=identity))
+
+    def run_server(self, target: ServerTarget):
+        count = sum((target.include_web, target.include_ssh, target.include_docker))
+        self.start_check(_server_label(target), "Идёт проверка…", self.scan_server, target, total=count)
+
+    def _controls(self, busy):
+        for control in (self.site_address, self.site_button, self.choose, self.again, self.remote_option, self.ssh_target,
+                        self.choose_key, self.extra_option, self.report_actions, *self.options):
+            control.state(["disabled" if busy else "!disabled"])
+        for name, form in self.pages.items():
+            if name != self.current:
+                self.tabs.tab(form, state="disabled" if busy else "normal")
+        if not busy:
+            self._settings_changed()
+
+    def start_check(self, label, title, worker, target, total=0, *, summary=None):
+        if self.running:
+            return
+        self.running = True
+        self.using_extra = self.extended.get()
+        self._hide_tips()
+        self._controls(True)
+        self.active_label = label
+        self.partial = {}
+        self.total = total
+        if summary is None:
+            summary = f"Получено ответов 0 из {total}" if total else "Читаю доступные файлы…"
+        self._display(label, title, summary, "", ready=False)
         self.progress.grid()
-        self.progress.start(14)
-        Thread(target=self.scan, args=(path,), daemon=True).start()
-        self.root.after(70, self.poll)
+        if total:
+            self.progress.configure(mode="determinate", value=0, maximum=total)
+        else:
+            self.progress.configure(mode="indeterminate", value=0, maximum=100)
+            self.progress.start(18)
+        Thread(target=worker, args=(target,), daemon=True).start()
+        self.poll_timer = self.root.after(40, self.poll)
 
     def scan(self, path: Path):
+        last = 0.0
+
+        def progress(scanned, findings):
+            nonlocal last
+            now = monotonic()
+            if now - last >= 0.1:
+                last = now
+                self.results.put(("files", (scanned, findings)))
+
+        def tool_progress(name, count):
+            self.results.put(("tool", (name, count)))
+
         try:
-            self.results.put(_report(scan_project(path)))
-        except (OSError, ValueError, RecursionError):
-            self.results.put(("Не удалось проверить папку", "", "Выбери доступную локальную папку без символических ссылок."))
+            options = {"extended": True, "tool_progress": tool_progress} if self.using_extra else {}
+            if osv_prepared():
+                options.update(osv=True, tool_progress=tool_progress)
+            if local_analyzers_prepared():
+                options.update(local_analyzers=True, tool_progress=tool_progress)
+            scan = scan_project(path, progress=progress, **options)
+            result = _report(scan, fold_dependencies=True)
+            key = path.resolve(), tuple(sorted(name for name in options if name != "tool_progress"))
+            previous = self.project_baseline
+            if previous is not None and previous[0] == key:
+                delta = comparison(previous[1], scan)
+                result = (*result[:2], (*delta, *result[2]))
+            if not scan.incomplete:
+                self.project_baseline = key, scan
+        except Exception:
+            # Do not echo paths, credentials or tracebacks from untrusted inputs.
+            result = ("Проверка неполная", "Не удалось проверить папку",
+                      "Убедись, что папка доступна и открыта напрямую, без символических ссылок. Затем повтори проверку.")
+        self.results.put(("done", result))
+
+    def scan_server(self, target: ServerTarget):
+        def progress(name, check):
+            self.results.put(("section", (name, check)))
+
+        try:
+            result = _report_server(check_server(target, progress=progress), target, fold_dependencies=True)
+        except Exception:
+            result = ("Проверка неполная", "Не удалось получить результаты",
+                      "Проверь выбранные параметры и доступность нужных инструментов. Повтори проверку.")
+        self.results.put(("done", result))
 
     def poll(self):
-        try:
-            title, summary, details = self.results.get_nowait()
-        except Empty:
-            self.root.after(70, self.poll)
-            return
-        self.status.configure(text=title)
-        self.summary.configure(text=summary)
-        self.set_details(details)
-        self.clipboard_text = "\n".join((title, self.path_label.cget("text"), summary, "", details))
-        self.progress.stop()
-        self.progress.grid_remove()
-        self.choose.state(["!disabled"])
-        self.copy.state(["!disabled"])
+        self.poll_timer = None
+        while True:
+            try:
+                kind, data = self.results.get_nowait()
+            except Empty:
+                self.poll_timer = self.root.after(50, self.poll)
+                return
+            if kind == "files":
+                self.summary.configure(text=f"Прочитано файлов {data[0]}   ·   Замечаний {data[1]}")
+            elif kind == "tool":
+                unit = {"osv": "Версий пакетов", "trivy": "Архивов образов"}.get(data[0], "Файлов")
+                self.summary.configure(text=f"{TOOL_NAMES[data[0]]}   ·   {unit} {data[1]}")
+            elif kind == "section":
+                name, check = data
+                self.partial[name] = "Проверка неполная" if check.incomplete else "Проверено"
+                self.progress.configure(value=len(self.partial))
+                self.summary.configure(text=f"Получено ответов {len(self.partial)} из {self.total}")
+                self.set_details("\n\n".join(f"{_SECTIONS[key]}  ·  {value}" for key, value in self.partial.items()))
+            else:
+                self.progress.stop()
+                self.progress.grid_remove()
+                self.running = False
+                self._controls(False)
+                self.history[self.current] = self.active_label, *data
+                self._display(*self.history[self.current])
+                return
 
-    def set_details(self, details: str):
+    def _display(self, label, title, summary, details, *, ready=True):
+        self.full_label = label
+        self._show_target(max(200, self.body.winfo_width() - 44))
+        if label:
+            self.path_label.grid()
+        else:
+            self.path_label.grid_remove()
+        color = {"Разбор неполный": "#914915", "Есть что проверить": "#1954C4",
+                 "Проверка неполная": "#914915", "Есть замечания": "#A82230",
+                 "Замечаний по текущим правилам нет": "#136548"}.get(title, _INK)
+        self.status.configure(text=title, foreground=color)
+        self.summary.configure(text=summary, wraplength=max(200, self.body.winfo_width() - 12))
+        if ready:
+            full = details if isinstance(details, str) else "\n\n".join(
+                "\n\n".join(block.full) if isinstance(block, ReportGroup) else block for block in details)
+            self.clipboard_text = "\n".join((title, label, summary, "", full))
+        else:
+            self.clipboard_text = ""
+        if self.copy_timer is not None:
+            self.root.after_cancel(self.copy_timer)
+            self.copy_timer = None
+        self.copy.configure(text="Скопировать отчёт")
+        if ready:
+            self.copy.state(["!disabled"])
+            self.copy.grid()
+        else:
+            self.copy.state(["disabled"])
+            self.copy.grid_remove()
+        self.set_details(details)
+
+    def set_details(self, details: str | tuple[str | ReportGroup, ...]):
         self.report.configure(state="normal")
         self.report.delete("1.0", "end")
-        self.report.insert("1.0", details)
+        blocks = details.split("\n\n", _MAX_BLOCKS) if isinstance(details, str) else details
+        if len(blocks) > _MAX_BLOCKS:
+            blocks = ["Показана часть отчёта. Нажми «Скопировать отчёт», чтобы получить весь текст.", *blocks[:_MAX_BLOCKS]]
+        for number, block in enumerate(blocks):
+            if number:
+                self.report.insert("end", "\n" if isinstance(block, ReportGroup) else "\n\n")
+            if isinstance(block, ReportGroup):
+                self._insert_group(block, number)
+                continue
+            if block.count("\n") > 200:
+                block = "\n".join(block.split("\n", 200)[:200]) + "\nПолный список доступен в копии отчёта."
+            for index, line in enumerate(block.splitlines()):
+                if index:
+                    self.report.insert("end", "\n")
+                tag = ""
+                if index == 0:
+                    tag = next((key for key, level in _LEVEL.items() if line.startswith(level + "  ·  ")), "section")
+                    if "  ·  Проверено" in line or line == "Проверено":
+                        tag = "good"
+                    elif "  ·  Проверка неполная" in line or line == "Не удалось проверить":
+                        tag = "warn"
+                    elif "  ·  Пропущено" in line or line == "Пропущено при обходе":
+                        tag = "muted"
+                elif line.startswith("Как исправить   "):
+                    self.report.insert("end", "Как исправить   ", "fix_label")
+                    line = line.removeprefix("Как исправить   ")
+                    tag = "fix"
+                elif line.startswith(("SRC.", "CFG-", "AGENT.", "secret.", "SSH-", "CONTAINER-", "HTTP-",
+                                      "RUFF-", "HADOLINT-", "CSP-EVALUATOR-", "EXT-", "MDN-", "SITE-", "OSV-",
+                                      "ZIZMOR-", "TRIVY-", "ARTIFACT-")):
+                    tag = "rule"
+                self.report.insert("end", line, tag)
         self.report.configure(state="disabled")
+        self.report.yview_moveto(0)
+
+    def _insert_group(self, group: ReportGroup, index: int):
+        tag = f"dependency_details_{index}"
+        button = ttk.Button(self.report, style="Dependency.TButton", text="▸ " + group.caption, takefocus=True)
+
+        def toggle():
+            self.report.configure(state="normal")
+            try:
+                ranges = self.report.tag_ranges(tag)
+                if ranges:
+                    self.report.delete(ranges[0], ranges[-1])
+                    button.configure(text="▸ " + group.caption)
+                else:
+                    rows = list(group.rows[:200])
+                    if len(group.rows) > len(rows):
+                        rows.append("Полный список доступен в копии отчёта.")
+                    point = self.report.index(f"{button} +1c")
+                    self.report.insert(point, "\n" + "\n".join((group.label, *rows)), (tag,))
+                    button.configure(text="▾ " + group.caption)
+            finally:
+                self.report.configure(state="disabled")
+
+        button.configure(command=toggle)
+        self.report.window_create("end", window=button, align="center")
 
     def copy_report(self):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(self.clipboard_text)
-        self.copy.configure(text="Отчёт скопирован")
-        self.root.after(1500, lambda: self.copy.configure(text="Скопировать отчёт"))
+        if self.running or not self.clipboard_text:
+            return
+        if self.copy_timer is not None:
+            self.root.after_cancel(self.copy_timer)
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.clipboard_text)
+            self.copy.configure(text="Скопировано")
+        except tk.TclError:
+            self.copy.configure(text="Буфер занят")
+
+        def restore():
+            self.copy_timer = None
+            self.copy.configure(text="Скопировать отчёт")
+
+        self.copy_timer = self.root.after(1500, restore)
 
 
 def main() -> None:
     root = tk.Tk()
     window = _Window(root)
     if len(sys.argv) > 1 and sys.argv[1]:
-        root.after_idle(window.start, Path(sys.argv[1]))
-    else:
-        root.after(100, window.pick_folder)
+        root.after_idle(window.start_input, Path(sys.argv[1]))
     root.mainloop()
 
 

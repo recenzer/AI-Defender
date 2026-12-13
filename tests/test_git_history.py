@@ -77,6 +77,20 @@ class GitHistoryTests(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["scanned_objects"], 2)
 
+    def test_new_provider_formats_are_found_in_deleted_content(self):
+        tokens = ["glpat-" + "Rd7-" * 9 + ".01.012345678", "npm_" + "Sf8" * 12, "sk_" + "live_" + "Tg9" * 8]
+        path = "removed.txt"
+        self.commit(path, ("\n".join(tokens) + "\n").encode())
+        self.commit(path, b"public content\n")
+        report = scan_git_history(self.root, self.executable)
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["gaps"], [])
+        self.assertCountEqual([(item["rule"], item["line"]) for item in report["findings"]], [
+            ("secret.gitlab-token", 1), ("secret.npm-token", 2), ("secret.stripe-live-key", 3),
+        ])
+        for token in tokens:
+            self.assertNotIn(token, json.dumps(report))
+
     def test_bare_repository_and_detached_head(self):
         self.commit("old.txt", _FIRST.encode())
         self.commit("old.txt", b"public content\n")

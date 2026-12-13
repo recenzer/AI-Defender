@@ -34,3 +34,44 @@ class DockerSnapshot(unittest.TestCase):
     def test_missing_fields_do_not_establish_a_safe_container(self):
         baseline = fixture(Platform=None, Config={"User": ""})
         self.assertEqual([x.rule for x in check_container_snapshot(baseline)], ["CONTAINER-SNAPSHOT-INCOMPLETE"])
+
+    def test_published_sensitive_ports_are_checked_by_container_port(self):
+        snapshot = fixture(NetworkSettings={"Ports": {
+            "5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "30432"},
+                         {"HostIp": "::", "HostPort": "30432"}],
+            "2375/tcp": [{"HostIp": "::", "HostPort": ""}],
+        }})
+        findings = check_container_snapshot(snapshot)
+        self.assertEqual([item.rule for item in findings], ["CONTAINER-SENSITIVE-PORT-PUBLISHED"] * 2)
+        self.assertEqual([item.severity for item in findings], ["medium", "high"])
+        summaries = [item.message for item in findings]
+        self.assertIn("5432/tcp", summaries[0])
+        self.assertIn("2375/tcp", summaries[1])
+        self.assertNotIn("30432", json.dumps(summaries))
+        self.assertNotIn("0.0.0.0", json.dumps(summaries))
+
+    def test_loopback_and_unpublished_ports_do_not_warn(self):
+        snapshot = fixture(NetworkSettings={"Ports": {
+            "5432/tcp": [{"HostIp": "127.0.0.2", "HostPort": "5432"},
+                         {"HostIp": "::1", "HostPort": "5432"}],
+            "2375/tcp": None,
+            "443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5432"}],
+        }})
+        self.assertEqual(check_container_snapshot(snapshot), [])
+        self.assertEqual(check_container_snapshot(fixture(NetworkSettings={"Ports": None})), [])
+
+    def test_malformed_effective_port_fields_are_incomplete_with_findings_preserved(self):
+        snapshot = fixture(NetworkSettings={"Ports": {
+            "not-a-port": [],
+            "5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5432"},
+                         {"HostIp": "unresolved", "HostPort": "5432"},
+                         {"HostIp": "", "HostPort": "5432"},
+                         {"HostIp": "127.0.0.1", "HostPort": ""},
+                         {"HostIp": "::", "HostPort": "65536"}],
+        }})
+        self.assertEqual([item.rule for item in check_container_snapshot(snapshot)],
+                         ["CONTAINER-SENSITIVE-PORT-PUBLISHED", "CONTAINER-SNAPSHOT-INCOMPLETE"])
+        for network in ({}, None, {"Ports": []}):
+            with self.subTest(network=network):
+                self.assertEqual([item.rule for item in check_container_snapshot(fixture(NetworkSettings=network))],
+                                 ["CONTAINER-SNAPSHOT-INCOMPLETE"])

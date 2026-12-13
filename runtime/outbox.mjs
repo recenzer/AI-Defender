@@ -38,7 +38,7 @@ export class NotificationHost {
       ON CONFLICT (tenant, order_id, version, template) DO NOTHING
     `);
     this.existing = this.db.prepare(`
-      SELECT 1 FROM outbox WHERE tenant = ? AND order_id = ? AND version = ? AND template = ?
+      SELECT 1 FROM outbox WHERE tenant = ? AND order_id = ? AND version = ? AND template = ? AND recipient = ?
     `);
   }
 
@@ -62,7 +62,10 @@ export class NotificationHost {
       if (this.enqueue.run(template, tenant, orderId, user, order.version, order.recipient).changes === 1) {
         return 'queued';
       }
-      if (this.existing.get(tenant, orderId, order.version, template)) return 'duplicate';
+      // Check the current authorization and the recorded delivery before treating this as a retry.
+      const current = this.snapshot.get(tenant, orderId, user);
+      if (current?.version === order.version && current.recipient === order.recipient &&
+          this.existing.get(tenant, orderId, order.version, template, order.recipient)) return 'duplicate';
       return 'stale';
     });
   }

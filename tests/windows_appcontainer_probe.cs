@@ -24,6 +24,7 @@ internal static class WindowsAppContainerProbe
                 try { return File.ReadAllText(args[1]) == "private fixture" ? 0 : 20; }
                 catch (UnauthorizedAccessException) { return 43; }
             case "env": return Environment.GetEnvironmentVariable("AIDEFENDER_PRIVATE_FIXTURE") == null ? 44 : 0;
+            case "profile": return Profile(args[1] == "wait");
             case "spawn":
                 try
                 {
@@ -39,6 +40,23 @@ internal static class WindowsAppContainerProbe
             case "wait": Thread.Sleep(30000); return 0;
             default: return 19;
         }
+    }
+
+    private static int Profile(bool wait)
+    {
+        string localData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string temporary = Environment.GetEnvironmentVariable("TEMP");
+        if (String.IsNullOrEmpty(localData) || temporary != Path.Combine(localData, "Temp")) return 26;
+        Directory.CreateDirectory(temporary);
+        using (var marker = new FileStream(Path.Combine(temporary, "fixture.txt"), FileMode.CreateNew))
+        {
+            marker.WriteByte(71);
+            marker.Flush();
+            Console.WriteLine(localData);
+            Console.Out.Flush();
+            if (wait) Thread.Sleep(30000);
+        }
+        return 17;
     }
 
     private static int Broker(string[] args)

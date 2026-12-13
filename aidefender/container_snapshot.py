@@ -1,11 +1,68 @@
 """Review selected boundaries in a saved Docker container-inspect response."""
 
+from ipaddress import ip_address
+from pathlib import PurePosixPath
 import re
 
+from .container_ports import exposed_service
 from .model import Finding
 
 _SOCKETS = {"/var/run/docker.sock", "/run/docker.sock", "//./pipe/docker_engine"}
 _MANAGEMENT_PARENTS = {"/run", "/var/run", "//./pipe"}
+_ENDPOINT = re.compile(r"([0-9]{1,5})/(tcp|udp|sctp)", re.ASCII)
+_HOST_PORT = re.compile(r"[0-9]{1,5}", re.ASCII)
+_CREDENTIAL_SOURCE = re.compile(
+    r"/(?:etc(?:/shadow-?|/ssh(?:/ssh_host_(?:rsa|dsa|ecdsa|ed25519)_key)?)?"
+    r"|(?:root|home/(?!\.\./)[^/]+)/(?:\.ssh(?:/id_(?:rsa|dsa|ecdsa|ecdsa_sk|ed25519|ed25519_sk|mldsa44_ed25519))?"
+    r"|\.aws(?:/credentials)?|\.kube(?:/config)?|\.docker(?:/config\.json)?))"
+)
+
+
+def _review_ports(network, report):
+    if not isinstance(network, dict) or "Ports" not in network:
+        return False
+    ports = network["Ports"]
+    if ports is None:
+        return True
+    if not isinstance(ports, dict) or len(ports) > 1024:
+        return False
+
+    complete = True
+    for endpoint, bindings in ports.items():
+        match = _ENDPOINT.fullmatch(endpoint) if isinstance(endpoint, str) else None
+        if match is None or not 1 <= int(match[1]) <= 65535:
+            complete = False
+            continue
+        if bindings is None:
+            continue  # Exposed in image metadata, without a host publication.
+        if not isinstance(bindings, list) or len(bindings) > 128:
+            complete = False
+            continue
+        port, protocol = int(match[1]), match[2]
+        for binding in bindings:
+            if not isinstance(binding, dict):
+                complete = False
+                continue
+            host, host_port = binding.get("HostIp"), binding.get("HostPort")
+            try:
+                address = ip_address(host) if isinstance(host, str) and len(host) <= 45 and "%" not in host else None
+            except ValueError:
+                address = None
+            if address is None or not isinstance(host_port, str):
+                complete = False
+                continue
+            # An empty host port is a real publication in Docker's routed mode.
+            if not ((host_port == "" and address.is_unspecified) or
+                    (_HOST_PORT.fullmatch(host_port) and 1 <= int(host_port) <= 65535)):
+                complete = False
+                continue
+            exposed = exposed_service(port, port, protocol, str(address))
+            if exposed is not None:
+                severity, service = exposed
+                report("CONTAINER-SENSITIVE-PORT-PUBLISHED", severity,
+                       f"Docker publishes a port commonly used by {service} ({port}/{protocol}) beyond loopback.",
+                       "Remove unnecessary publication or restrict access to the intended interface and clients.")
+    return complete
 
 
 def _review(container, index):
@@ -60,6 +117,10 @@ def _review(container, index):
         report("CONTAINER-ADMINISTRATIVE-USER", "medium", "The configured container user is administrative.",
                "Use an explicitly non-administrative user and verify mapped host permissions.")
 
+    # Older saved snapshots may omit this entire section.
+    if "NetworkSettings" in container and not _review_ports(container["NetworkSettings"], report):
+        incomplete = True
+
     if not isinstance(mounts, list) or len(mounts) > 1024:
         incomplete = True
     else:
@@ -80,6 +141,12 @@ def _review(container, index):
             elif normalized == "/" or re.fullmatch(r"[A-Za-z]:", normalized):
                 report("CONTAINER-HOST-ROOT-MOUNT", "high", "A bind mount exposes the host filesystem root.",
                        "Mount only the smallest reviewed directory required for the workload.")
+            elif (platform == "linux" and mount["Type"] == "bind"
+                  and _CREDENTIAL_SOURCE.fullmatch(str(PurePosixPath(source)))):
+                # Read-only mounts can still disclose host files to the workload.
+                report("CONTAINER-HOST-CREDENTIAL-MOUNT", "high",
+                       "A bind mount includes a conventional host credential location, even if mounted read-only.",
+                       "Remove the host credential mount and supply only the workload-specific secrets it needs.")
 
     if incomplete:
         report("CONTAINER-SNAPSHOT-INCOMPLETE", "medium", "One or more selected container fields cannot be assessed.",

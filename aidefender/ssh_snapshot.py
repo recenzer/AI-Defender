@@ -29,6 +29,7 @@ _FIELDS = frozenset({
     "strictmodes", "permituserenvironment", "disableforwarding", "gatewayports", "allowtcpforwarding", "permitlisten",
     "kexalgorithms", "ciphers", "macs", "hostkeyalgorithms", "pubkeyacceptedalgorithms",
 })
+_LOG_LEVELS = frozenset({"quiet", "fatal", "error", "info", "verbose", "debug", "debug1", "debug2", "debug3"})
 _WINDOWS_INAPPLICABLE = frozenset({"permitrootlogin", "strictmodes", "permituserenvironment"})
 _KEY_ALIAS = {"pubkeyacceptedkeytypes": "pubkeyacceptedalgorithms",
               "challengeresponseauthentication": "kbdinteractiveauthentication"}
@@ -95,7 +96,11 @@ class _Review:
             selected = _FIELDS - _WINDOWS_INAPPLICABLE
         elif platform == "unix":
             selected = _FIELDS | {"kbdinteractiveauthentication"}
-        self.fields = _read_fields(text, selected)
+        # Older manual snapshots may omit LogLevel. Check X11 only where applicable.
+        optional = {"loglevel"}
+        if platform != "windows":
+            optional.update({"x11forwarding", "x11uselocalhost"})
+        self.fields = _read_fields(text, selected | optional)
         self.incomplete = set(selected).difference(self.fields)
         self.findings: list[Finding] = []
 
@@ -199,6 +204,15 @@ def _forwarding(review: _Review) -> None:
         review.add("gatewayports", "SSH-SNAPSHOT-REMOTE-FORWARD", "medium",
                    "This SSH context permits remote TCP forwarding with non-loopback binds and no server listen allowlist.",
                    "Disable remote forwarding or restrict binding and listen requests; verify network controls separately.")
+    if review.platform != "windows" and (
+        disabled == "no" or "x11forwarding" in review.fields or "x11uselocalhost" in review.fields
+    ):
+        x11 = review.option("x11forwarding", _BOOL)
+        local = review.option("x11uselocalhost", _BOOL)
+        if disabled == "no" and x11 == "yes" and local == "no":
+            review.add("x11uselocalhost", "SSH-SNAPSHOT-X11-WILDCARD", "medium",
+                       "This SSH context permits X11 forwarding with the display proxy bound beyond loopback.",
+                       "Set X11UseLocalhost yes or disable X11Forwarding if it is not needed.")
 
 
 def _algorithms(review: _Review) -> None:
@@ -220,6 +234,10 @@ def check_ssh_snapshot(text: str, *, platform: str | None = None) -> list[Findin
     _session_controls(review)
     _forwarding(review)
     _algorithms(review)
+    if "loglevel" in review.fields and review.option("loglevel", _LOG_LEVELS) == "quiet":
+        review.add("loglevel", "SSH-SNAPSHOT-AUTH-LOGGING-OFF", "medium",
+                   "This effective OpenSSH configuration sets LogLevel QUIET, suppressing routine authentication messages.",
+                   "Use LogLevel INFO or VERBOSE and verify the host's authentication log collection.")
     if review.incomplete:
         review.findings.append(_finding("SSH-SNAPSHOT-INCOMPLETE", "medium", 1,
                                         "Some selected effective OpenSSH settings are missing or unsupported in this snapshot.",

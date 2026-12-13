@@ -70,6 +70,7 @@ function send(res, status, result) {
 }
 
 export async function listenLocalGateway(gateway, port = 0) {
+  const submittedSockets = new WeakSet();
   const server = createServer({ headersTimeout: 2500, requestTimeout: 3500, keepAliveTimeout: 1000,
                                 connectionsCheckingInterval: 1000, maxHeaderSize: 4096 }, async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/notify') return send(res, 404, 'not_found');
@@ -83,6 +84,9 @@ export async function listenLocalGateway(gateway, port = 0) {
     if (authorization?.length !== 1 || proof?.length !== 1 || !authorization[0].startsWith('Bearer ')) {
       return send(res, 401, 'unauthorized');
     }
+    // A buffered second request can arrive before the first response closes the socket.
+    if (submittedSockets.has(req.socket)) return send(res, 503, 'unavailable');
+    submittedSockets.add(req.socket);
     const status = await gateway.submit(authorization[0].slice(7), proof[0]);
     return send(res, ...(Object.hasOwn(response, status) ? response[status] : [503, 'unavailable']));
   });

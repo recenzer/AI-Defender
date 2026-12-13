@@ -4,7 +4,7 @@ import { realpathSync } from 'node:fs';
 import { collectHttpSnapshot, signHttpSnapshot } from './collect_http.mjs';
 import { collectSshContexts, signSshContexts } from './collect_ssh.mjs';
 import { collectWindowsSnapshot, signWindowsSnapshot } from './collect_windows.mjs';
-import { createEgressObserver } from './egress.mjs';
+import { createEgressObserver, pinnedObserve } from './egress.mjs';
 import { readEgressPolicy } from './egress_policy.mjs';
 import { artifactContains, artifactDigest } from './release_manifest.mjs';
 import { readBytes } from './operator_snapshot.mjs';
@@ -19,8 +19,11 @@ function withCollectorKey(path, work) {
   try { return work(createPrivateKey(pem)); } finally { pem.fill(0); }
 }
 
-function httpSettings(routes, requestedPolicy) {
-  return { observer: createEgressObserver(readEgressPolicy(routes)),
+function httpSettings(routes, requestedPolicy, site = false) {
+  const options = site ? {
+    transport: (destination, signal) => pinnedObserve(destination, signal, { includeTransport: true }),
+  } : {};
+  return { observer: createEgressObserver(readEgressPolicy(routes), options),
     policy: JSON.parse(decode.decode(readBytes(requestedPolicy, 16 * 1024))) };
 }
 
@@ -48,9 +51,13 @@ function main([verb, ...args]) {
     const context = JSON.parse(decode.decode(readBytes(challengeFile, 4096)));
     return withCollectorKey(privateKey, (key) => signWindowsSnapshot({ context, check, target, key }));
   }
-  if (verb === 'read-http' && args.length === 2) {
+  if (verb === 'read-site' && args.length === 2) {
+    const { observer, policy } = httpSettings(...args, true);
+    return collectHttpSnapshot(observer, policy, { site: true });
+  }
+  if (['read-http', 'read-http-extended'].includes(verb) && args.length === 2) {
     const { observer, policy } = httpSettings(...args);
-    return collectHttpSnapshot(observer, policy);
+    return collectHttpSnapshot(observer, policy, { includePresence: verb === 'read-http-extended' });
   }
   if (verb === 'collect-http' && args.length === 6) {
     const [challengeFile, check, target, routes, requestedPolicy, privateKey] = args;

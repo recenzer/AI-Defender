@@ -1,13 +1,17 @@
 """Evaluate a trusted release plan against a stable artifact and operator evidence."""
 
+from hashlib import sha256
+import json
 from pathlib import Path
 import re
+from time import time
 
 from .fileio import is_link, read_regular
 from .model import SEVERITY
 
 _ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,95}\Z", re.ASCII)
 _PART = re.compile(r"[A-Za-z0-9._-]{1,120}\Z", re.ASCII)
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _SNAPSHOTS = {
     "http": (), "kubernetes": (), "terraform": ("TF-PLAN-UNRESOLVED", "TF-PLAN-INCOMPLETE"),
     "ssh": ("SSH-SNAPSHOT-INCOMPLETE",), "ssh-contexts": ("SSH-SNAPSHOT-INCOMPLETE",),
@@ -67,8 +71,11 @@ def _validate(plan, scope, revision):
             _path_parts(check.get("before"))
             _path_parts(check.get("after"))
         elif kind == "advisories":
-            expected = {"id", "kind", "file"}
+            expected = {"id", "kind", "file", "sha256"}
             _path_parts(check.get("file"))
+            digest = check.get("sha256")
+            if type(digest) is not str or _SHA256.fullmatch(digest) is None:
+                raise ValueError("dependency check requires the trusted evidence SHA-256")
         elif kind == "npm-installed":
             from .npm_installed import LOCK_DIGEST
 
@@ -132,7 +139,7 @@ def _evaluate(check, artifact, evidence, npm_cache):
         from .scan import scan_project
         result = scan_project(artifact, skip_generated=False)
         problems = _count(result.findings, check["threshold"])
-        if result.errors or result.unread_content or result.unsupported_policies or not result.scanned:
+        if result.incomplete:
             return "incomplete", problems, "artifact_inspection_incomplete"
     elif kind == "policy":
         from .cli import read_json
@@ -142,18 +149,21 @@ def _evaluate(check, artifact, evidence, npm_cache):
         if problems:
             return "blocked", problems, "permissions_broadened"
     elif kind == "advisories":
-        from .advisories import match_advisories
-        from .cli import read_json
+        from .advisories import AdvisoryDataError, query_packages, review_query_snapshot
+        from .cli import unique_keys
         from .inventory import collect
-        inventory = collect(artifact)
-        records = read_json(_file(evidence, check["file"]))
-        if (not inventory["lockfiles"] or inventory["unsupported_files"] or inventory["omitted_packages"] or
-                not inventory["packages"] or not records):
+        try:
+            packages = query_packages(collect(artifact))
+        except AdvisoryDataError:
             return "incomplete", 0, "dependency_inputs_incomplete"
-        comparison = match_advisories(inventory, records)
-        problems = len(comparison["matches"])
-        if not comparison["advisories_checked"] or comparison["coverage_gaps"]:
-            return "incomplete", problems, "dependency_coverage_incomplete"
+        raw = read_regular(_file(evidence, check["file"]), _CAP)
+        if sha256(raw).hexdigest() != check["sha256"]:
+            return "incomplete", 0, "dependency_evidence_digest_mismatch"
+        snapshot = json.loads(raw, object_pairs_hook=unique_keys)
+        try:
+            problems = review_query_snapshot(snapshot, packages, now=int(time()))
+        except AdvisoryDataError:
+            return "incomplete", 0, "dependency_coverage_incomplete"
         if problems:
             return "blocked", problems, "dependency_advisory_matched"
     elif kind == "npm-installed":

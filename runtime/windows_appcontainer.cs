@@ -1,6 +1,7 @@
 // Native Windows launcher. The operator chooses the executable and arguments.
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -15,27 +16,39 @@ internal static class WindowsAppContainer
     private const int SecurityCapabilitiesAttribute = 0x00020009;
     private const int JobListAttribute = 0x0002000D;
     private const int HandleListAttribute = 0x00020002;
+    private const int AllApplicationPackagesPolicyAttribute = 0x0002000F;
+    private const int AllApplicationPackagesOptOut = 1;
     private const uint ReadPipe = 0x00100081; // SYNCHRONIZE, FILE_READ_ATTRIBUTES, FILE_READ_DATA
     private const uint WritePipe = 0x00100082; // SYNCHRONIZE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA
     private const int TokenIsAppContainer = 29;
     private const int TokenCapabilities = 30;
     private const int TokenAppContainerSid = 31;
+    private const int TokenIsLessPrivilegedAppContainer = 46;
     private const uint WaitTimeout = 258;
     private const uint TimeoutExitCode = 124;
 
     private static int Main(string[] args)
     {
-        bool protocol = args.Length > 0 && args[0] == "--stdio";
-        int first = protocol ? 1 : 0;
-        uint deadline;
-        if (args.Length < first + 3 || args[first] != "--timeout-ms" ||
-            !UInt32.TryParse(args[first + 1], NumberStyles.None, CultureInfo.InvariantCulture, out deadline) ||
-            deadline < 100 || deadline > 60000)
+        bool protocol = false;
+        bool lpac = false;
+        int first = 0;
+        while (first < args.Length)
         {
-            Console.Error.WriteLine("Usage: aidefender-appcontainer [--stdio] --timeout-ms 100..60000 ABSOLUTE-EXE [ARG...]");
+            if (args[first] == "--stdio" && !protocol) protocol = true;
+            else if (args[first] == "--lpac" && !lpac) lpac = true;
+            else break;
+            first++;
+        }
+        uint timeout;
+        if (args.Length < first + 3 || args[first] != "--timeout-ms" ||
+            !UInt32.TryParse(args[first + 1], NumberStyles.None, CultureInfo.InvariantCulture, out timeout) ||
+            timeout < 100 || timeout > 60000)
+        {
+            Console.Error.WriteLine("Usage: aidefender-appcontainer [--stdio] [--lpac] --timeout-ms 100..60000 ABSOLUTE-EXE [ARG...]");
             return 2;
         }
 
+        long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * timeout / 1000;
         try
         {
             int program = first + 2;
@@ -52,7 +65,7 @@ internal static class WindowsAppContainer
             RequireService("MpsSvc");
             RequireFirewallProfiles();
             uint exitCode;
-            bool finished = Run(executable, command, protocol, deadline, out exitCode);
+            bool finished = Run(executable, command, protocol, lpac, deadline, out exitCode);
             TextWriter status = protocol ? Console.Error : Console.Out;
             if (!finished)
             {
@@ -136,8 +149,18 @@ internal static class WindowsAppContainer
         finally { Marshal.ReleaseComObject(policy); }
     }
 
-    private static bool Run(string executable, StringBuilder command, bool protocol, uint deadline, out uint exitCode)
+    private static uint RemainingMilliseconds(long deadline)
     {
+        long ticks = deadline - Stopwatch.GetTimestamp();
+        return ticks <= 0 ? 0 : (uint)Math.Ceiling(ticks * 1000.0 / Stopwatch.Frequency);
+    }
+
+    private static bool Run(string executable, StringBuilder command, bool protocol, bool lpac, long deadline,
+        out uint exitCode)
+    {
+        exitCode = TimeoutExitCode;
+        if (RemainingMilliseconds(deadline) == 0) return false;
+
         string profile = "AI-Defender.Run." + Guid.NewGuid().ToString("N");
         IntPtr sid;
         Marshal.ThrowExceptionForHR(CreateAppContainerProfile(profile, "AI-Defender", "Temporary restricted process",
@@ -145,7 +168,7 @@ internal static class WindowsAppContainer
         try
         {
             RequireNoLoopbackExemption(sid);
-            return RunInProfile(executable, command, sid, protocol, deadline, out exitCode);
+            return RunInProfile(executable, command, sid, protocol, lpac, deadline, out exitCode);
         }
         finally
         {
@@ -182,9 +205,12 @@ internal static class WindowsAppContainer
         }
     }
 
-    private static bool RunInProfile(string executable, StringBuilder command, IntPtr sid, bool protocol, uint deadline,
-        out uint exitCode)
+    private static bool RunInProfile(string executable, StringBuilder command, IntPtr sid, bool protocol, bool lpac,
+        long deadline, out uint exitCode)
     {
+        exitCode = TimeoutExitCode;
+        if (RemainingMilliseconds(deadline) == 0) return false;
+
         IntPtr job = CreateJobObject(IntPtr.Zero, null);
         Require(job != IntPtr.Zero, "CreateJobObject");
         try
@@ -195,22 +221,22 @@ internal static class WindowsAppContainer
             limits.ProcessMemoryLimit = new UIntPtr(512 * 1024 * 1024);
             Require(SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(typeof(JobLimits))),
                 "SetInformationJobObject");
-            ProcessInformation process = CreateSuspended(executable, command, sid, job, protocol);
+            ProcessInformation process = CreateSuspended(executable, command, sid, job, protocol, lpac);
             try
             {
-                VerifyToken(process.Process, sid);
+                VerifyToken(process.Process, sid, lpac);
                 bool inJob;
                 Require(IsProcessInJob(process.Process, job, out inJob), "IsProcessInJob");
                 if (!inJob) throw new InvalidOperationException("Missing process job.");
+                if (RemainingMilliseconds(deadline) == 0) return false;
                 if (ResumeThread(process.Thread) != 1) throw new InvalidOperationException("Unable to resume process.");
 
-                uint wait = WaitForSingleObject(process.Process, deadline);
-                if (wait == WaitTimeout)
-                {
-                    exitCode = TimeoutExitCode;
-                    return false;
-                }
+                uint remaining = RemainingMilliseconds(deadline);
+                if (remaining == 0) return false;
+                uint wait = WaitForSingleObject(process.Process, remaining);
+                if (wait == WaitTimeout) return false;
                 Require(wait == 0, "WaitForSingleObject");
+                if (RemainingMilliseconds(deadline) == 0) return false;
                 Require(GetExitCodeProcess(process.Process, out exitCode), "GetExitCodeProcess");
                 return true;
             }
@@ -232,7 +258,7 @@ internal static class WindowsAppContainer
     }
 
     private static ProcessInformation CreateSuspended(string executable, StringBuilder command, IntPtr sid, IntPtr job,
-        bool protocol)
+        bool protocol, bool lpac)
     {
         int capabilitiesSize = Marshal.SizeOf(typeof(SecurityCapabilities));
         IntPtr capabilities = Marshal.AllocHGlobal(capabilitiesSize);
@@ -240,11 +266,12 @@ internal static class WindowsAppContainer
         IntPtr attributes = IntPtr.Zero;
         IntPtr environment = IntPtr.Zero;
         IntPtr handles = IntPtr.Zero;
+        IntPtr packagesPolicy = IntPtr.Zero;
         bool initialized = false;
         try
         {
             IntPtr size = IntPtr.Zero;
-            int attributeCount = protocol ? 3 : 2;
+            int attributeCount = 2 + (protocol ? 1 : 0) + (lpac ? 1 : 0);
             InitializeProcThreadAttributeList(IntPtr.Zero, attributeCount, 0, ref size);
             Require(size != IntPtr.Zero && Marshal.GetLastWin32Error() == 122, "Size of startup attributes");
             attributes = Marshal.AllocHGlobal(size);
@@ -255,6 +282,12 @@ internal static class WindowsAppContainer
             Marshal.WriteIntPtr(jobList, job);
             AddAttribute(attributes, SecurityCapabilitiesAttribute, capabilities, capabilitiesSize);
             AddAttribute(attributes, JobListAttribute, jobList, IntPtr.Size);
+            if (lpac)
+            {
+                packagesPolicy = Marshal.AllocHGlobal(sizeof(int));
+                Marshal.WriteInt32(packagesPolicy, AllApplicationPackagesOptOut);
+                AddAttribute(attributes, AllApplicationPackagesPolicyAttribute, packagesPolicy, sizeof(int));
+            }
 
             environment = Marshal.StringToHGlobalUni(EnvironmentBlock(sid));
             var startup = new StartupInfoEx();
@@ -286,6 +319,7 @@ internal static class WindowsAppContainer
             }
             Marshal.FreeHGlobal(attributes);
             Marshal.FreeHGlobal(environment);
+            Marshal.FreeHGlobal(packagesPolicy);
             Marshal.FreeHGlobal(capabilities);
             Marshal.FreeHGlobal(jobList);
         }
@@ -349,10 +383,11 @@ internal static class WindowsAppContainer
             IntPtr.Zero, IntPtr.Zero), "UpdateProcThreadAttribute " + attribute);
     }
 
-    private static void VerifyToken(IntPtr process, IntPtr sid)
+    private static void VerifyToken(IntPtr process, IntPtr sid, bool lpac)
     {
         IntPtr token;
-        Require(OpenProcessToken(process, 0x8, out token), "OpenProcessToken"); // TOKEN_QUERY
+        uint rights = lpac ? 0xAu : 0x8u; // TOKEN_QUERY, plus TOKEN_DUPLICATE for the LPAC access check
+        Require(OpenProcessToken(process, rights, out token), "OpenProcessToken");
         try
         {
             if (!CheckToken(token, TokenIsAppContainer, value => Marshal.ReadInt32(value) != 0) ||
@@ -361,8 +396,52 @@ internal static class WindowsAppContainer
                     IntPtr actual = Marshal.ReadIntPtr(value);
                     return actual != IntPtr.Zero && EqualSid(actual, sid);
                 })) throw new InvalidOperationException("Process did not receive the restricted token.");
+            if (lpac && !CheckLpac(token, sid))
+                throw new InvalidOperationException("Process did not receive a least-privileged AppContainer token.");
         }
         finally { CloseHandle(token); }
+    }
+
+    private static bool CheckLpac(IntPtr token, IntPtr sid)
+    {
+        uint isLpac, size;
+        if (GetTokenDword(token, TokenIsLessPrivilegedAppContainer, out isLpac, sizeof(uint), out size))
+            return size == sizeof(uint) && isLpac != 0;
+        int error = Marshal.GetLastWin32Error();
+        if (error != 87 && error != 50)
+            throw new Win32Exception(error, "GetTokenInformation for LPAC");
+
+        // Some builds reject this token information class. Verify the opt-out effect
+        // on the suspended child's token without granting access to any real resource.
+        IntPtr identificationToken;
+        Require(DuplicateToken(token, 1, out identificationToken), "DuplicateToken for LPAC"); // SecurityIdentification
+        try
+        {
+            return AllowsPackageRead(identificationToken, new SecurityIdentifier(sid).Value)
+                && !AllowsPackageRead(identificationToken, "S-1-15-2-1");
+        }
+        finally { CloseHandle(identificationToken); }
+    }
+
+    private static bool AllowsPackageRead(IntPtr token, string packageSid)
+    {
+        IntPtr descriptor;
+        // Everyone satisfies the user portion. Only the package ACE can satisfy the AppContainer portion.
+        string sddl = "O:SYG:SYD:(A;;0x1;;;WD)(A;;0x1;;;" + packageSid + ")";
+        Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero),
+            "Build LPAC access-check descriptor");
+        try
+        {
+            var mapping = new GenericMapping { Read = 1, Write = 2, Execute = 4, All = 7 };
+            PrivilegeSet privileges;
+            uint size = (uint)Marshal.SizeOf(typeof(PrivilegeSet));
+            uint granted;
+            bool allowed;
+            Require(AccessCheck(descriptor, token, 1, ref mapping, out privileges, ref size, out granted, out allowed),
+                "AccessCheck for LPAC");
+            return allowed;
+        }
+        finally { LocalFree(descriptor); }
     }
 
     private static bool CheckToken(IntPtr token, int kind, Func<IntPtr, bool> validate)
@@ -389,6 +468,20 @@ internal static class WindowsAppContainer
     {
         public IntPtr AppContainerSid, Capabilities;
         public uint CapabilityCount, Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GenericMapping
+    {
+        public uint Read, Write, Execute, All;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PrivilegeSet
+    {
+        public uint Count, Control, LuidLow;
+        public int LuidHigh;
+        public uint Attributes;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -447,9 +540,21 @@ internal static class WindowsAppContainer
     private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr buffer, uint size, out uint used);
+    [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
+    private static extern bool GetTokenDword(IntPtr token, int kind, out uint value, uint size, out uint used);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateToken(IntPtr token, int impersonationLevel, out IntPtr duplicate);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string descriptor, uint revision,
+        out IntPtr result, IntPtr resultSize);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AccessCheck(IntPtr descriptor, IntPtr token, uint desired,
+        ref GenericMapping mapping, out PrivilegeSet privileges, ref uint privilegeSize, out uint granted,
+        out bool allowed);
     [DllImport("firewallapi.dll")]
     private static extern uint NetworkIsolationGetAppContainerConfig(out uint count, out IntPtr entries);
     [DllImport("kernel32.dll")] private static extern IntPtr GetProcessHeap();
+    [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr memory);
     [DllImport("kernel32.dll")] private static extern bool HeapFree(IntPtr heap, uint flags, IntPtr block);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);

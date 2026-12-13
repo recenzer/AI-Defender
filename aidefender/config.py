@@ -10,8 +10,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from shlex import shlex
 
+from .android_config import scan_android
+from .aspnet_config import scan_aspnet_compose, scan_aspnet_kubernetes
+from .container_ports import exposed_service
+from .docker_daemon import scan_docker_daemon
 from .model import Finding
+from .package_config import PACKAGE_FILES, scan_package_config
+from .service_config import SERVICE_FILES, scan_service_config
+from .spring_config import scan_spring_config
 
 
 _LIST = "[]"
@@ -31,9 +39,14 @@ _KUBE_SPEC = {
         ("spec", "template", "spec"),
     ),
 }
-_CONTAINER_SECURITY = frozenset(
-    (name, _LIST, "securityContext") for name in ("containers", "initContainers", "ephemeralContainers")
-)
+_CONTAINERS = ("containers", "initContainers", "ephemeralContainers")
+_CONTAINER_SECURITY = frozenset((name, _LIST, "securityContext") for name in _CONTAINERS)
+_CONTAINER_ENV = frozenset((name, _LIST, "env", _LIST) for name in _CONTAINERS)
+_NODE_TLS = "NODE_TLS_REJECT_UNAUTHORIZED"
+_SYS_ADMIN = {"SYS_ADMIN", "CAP_SYS_ADMIN"}
+_YAML_NULL = {"null", "Null", "NULL", "~"}
+_PORT_RANGE = re.compile(r"([0-9]{1,5})(?:-([0-9]{1,5}))?\Z")
+_PORT_MAPPING_FIELDS = {"target", "published", "host_ip", "protocol", "mode"}
 
 
 @dataclass(frozen=True)
@@ -41,6 +54,9 @@ class _Entry:
     path: tuple[str, ...]
     value: str
     line: int
+    list_items: tuple[int, ...]
+    raw: str
+    opaque: bool = False
 
 
 def _strip_yaml_comment(value: str) -> str:
@@ -72,9 +88,14 @@ def _scalar(value: str) -> str:
     return value
 
 
-def _yaml_documents(text: str) -> list[list[_Entry]]:
+def _yaml_entry(stack: list[tuple[int, str, int]], raw: str, line: int, *, opaque: bool = False) -> _Entry:
+    return _Entry(tuple(key for _, key, _ in stack), _scalar(raw), line,
+                  tuple(start for _, key, start in stack if key == _LIST), raw, opaque)
+
+
+def _yaml_documents(text: str, *, keep_opaque: bool = False) -> list[list[_Entry]]:
     documents: list[list[_Entry]] = [[]]
-    stack: list[tuple[int, str]] = []
+    stack: list[tuple[int, str, int]] = []
     opaque_indent = None
     for lineno, raw in enumerate(text.splitlines(), start=1):
         stripped = raw.lstrip(" ")
@@ -99,7 +120,7 @@ def _yaml_documents(text: str) -> list[list[_Entry]]:
         ):
             stack.pop()
         if item:
-            stack.append((indent, _LIST))
+            stack.append((indent, _LIST, lineno))
             indent += item.end()
             stripped = stripped[item.end():]
         mapping = _MAPPING.fullmatch(stripped)
@@ -107,19 +128,23 @@ def _yaml_documents(text: str) -> list[list[_Entry]]:
             if item and stripped:
                 if _BLOCK.fullmatch(stripped) or stripped.startswith(("{", "[", "&", "*", "!")):
                     opaque_indent = item_indent
+                    if keep_opaque:
+                        documents[-1].append(_yaml_entry(stack, stripped, lineno, opaque=True))
                 else:
-                    documents[-1].append(_Entry(tuple(key for _, key in stack), _scalar(stripped), lineno))
+                    documents[-1].append(_yaml_entry(stack, stripped, lineno))
             elif not item:
                 # Unsupported multiline structure: do not infer the meaning of its children.
                 opaque_indent = indent
             continue
         key, value = mapping.groups()
         value = value or ""
-        stack.append((indent, key))
+        stack.append((indent, key, lineno))
         if _BLOCK.fullmatch(value) or value.startswith(("&", "*", "!", "{", "[")):
             opaque_indent = indent
+            if keep_opaque:
+                documents[-1].append(_yaml_entry(stack, value, lineno, opaque=True))
             continue
-        documents[-1].append(_Entry(tuple(part for _, part in stack), _scalar(value), lineno))
+        documents[-1].append(_yaml_entry(stack, value, lineno))
     return documents
 
 
@@ -127,12 +152,118 @@ def _finding(path: str, line: int, rule: str, severity: str, message: str, remed
     return Finding(rule=rule, severity=severity, path=path, line=line, message=message, remediation=remediation)
 
 
-def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
+def _node_tls_finding(path: str, line: int) -> Finding:
+    return _finding(
+        path, line, "CFG-NODE-TLS-VERIFICATION-DISABLED", "high",
+        "This environment setting disables default TLS certificate verification for Node.js processes.",
+        "Remove the setting and configure the required certificate trust roots.",
+    )
+
+
+def _port_range(value: str, *, published: bool = False) -> tuple[int, int] | None:
+    match = _PORT_RANGE.fullmatch(value)
+    if match is None:
+        return None
+    first = int(match[1])
+    last = int(match[2]) if match[2] is not None else first
+    if first < (0 if published else 1) or first > last or last > 65535:
+        return None
+    return first, last
+
+
+def _short_compose_port(entry: _Entry) -> tuple[int, int, str, str | None] | None:
+    ports, sep, protocol = entry.value.partition("/")
+    parts = ports.rsplit(":", 2)
+    # Keep YAML 1.1 sexagesimal coercion and complex plain scalars out of the scan.
+    if len(parts) > 1 and not entry.raw.startswith(('"', "'")):
+        return None
+    target = _port_range(parts[-1])
+    if target is None:
+        return None
+    if len(parts) > 1 and parts[-2]:
+        published = _port_range(parts[-2], published=True)
+        if published is None or (target[0] != target[1] and published[1] - published[0] != target[1] - target[0]):
+            return None
+    host = parts[0] if len(parts) == 3 else None
+    return *target, protocol if sep else "tcp", host or None
+
+
+def _long_compose_port(fields: dict[str, _Entry]) -> tuple[int, int, str, str | None] | None:
+    if "target" not in fields or any(entry.opaque or not entry.raw for entry in fields.values()):
+        return None
+    target = _port_range(fields["target"].value)
+    if target is None or target[0] != target[1]:
+        return None
+    if "published" in fields and _port_range(fields["published"].value, published=True) is None:
+        return None
+    if "mode" in fields and fields["mode"].value not in {"host", "ingress"}:
+        return None
+    return *target, fields["protocol"].value if "protocol" in fields else "tcp", (
+        fields["host_ip"].value if "host_ip" in fields else None
+    )
+
+
+def _compose_port_findings(path: str, entries: list[_Entry]) -> list[Finding]:
+    host_services = set()
+    short_ports = []
+    long_ports: dict[tuple[str, int], dict[str, _Entry]] = {}
+    ambiguous = set()
+    for entry in entries:
+        if len(entry.path) < 3 or entry.path[0] != "services":
+            continue
+        service, option = entry.path[1], entry.path[2:]
+        if option == ("network_mode",) and (entry.opaque or entry.value == "host"):
+            host_services.add(service)
+        if option[:2] != ("ports", _LIST) or len(entry.list_items) != 1:
+            continue
+        port_id = service, entry.list_items[0]
+        if len(option) == 2:
+            ambiguous.add(port_id)  # A list entry cannot also be a block mapping.
+            if not entry.opaque:
+                short_ports.append((service, entry.line, _short_compose_port(entry)))
+        elif len(option) == 3 and option[2] in _PORT_MAPPING_FIELDS:
+            fields = long_ports.setdefault(port_id, {})
+            if option[2] in fields:
+                ambiguous.add(port_id)
+            fields[option[2]] = entry
+
+    candidates = short_ports + [
+        (service, fields["target"].line, _long_compose_port(fields))
+        for (service, start), fields in long_ports.items()
+        if (service, start) not in ambiguous and "target" in fields
+    ]
     findings = []
+    for service, line, port in candidates:
+        if service in host_services or port is None:
+            continue
+        risk = exposed_service(*port)
+        if risk is None:
+            continue
+        severity, label = risk
+        findings.append(_finding(
+            path, line, "CFG-COMPOSE-SENSITIVE-PORT-PUBLISHED", severity,
+            f"Compose can publish a port commonly used by {label} on a non-loopback interface.",
+            "Remove the host port mapping if only containers use the service, or bind it to a reviewed interface.",
+        ))
+    return findings
+
+
+def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
+    findings = scan_aspnet_compose(path, entries)
+    findings.extend(_compose_port_findings(path, entries))
+    node_tls: dict[str, _Entry | None] = {}
     for entry in entries:
         if len(entry.path) < 3 or entry.path[0] != "services" or entry.path[1] == _LIST:
             continue
         option = entry.path[2:]
+        if option == ("environment", _NODE_TLS):
+            node_tls[entry.path[1]] = entry if not entry.opaque and entry.value == "0" else None
+        elif option == ("environment", _LIST):
+            name, _, value = entry.value.partition("=")
+            if not entry.opaque and name == _NODE_TLS:
+                node_tls[entry.path[1]] = entry if value == "0" else None
+        if entry.opaque:
+            continue
         if option in {("privileged",), ("build", "privileged")} and entry.value.lower() == "true":
             findings.append(_finding(
                 path, entry.line, "CFG-COMPOSE-PRIVILEGED", "high", "A Compose service requests privileged access.",
@@ -148,19 +279,54 @@ def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
                 path, entry.line, "CFG-COMPOSE-DOCKER-SOCKET", "high", "A Compose service mounts the Docker daemon socket.",
                 "Remove the socket mount or use a separate broker with narrowly scoped authorization.",
             ))
+        elif option == ("cap_add", _LIST) and entry.value.upper() in _SYS_ADMIN:
+            findings.append(_finding(
+                path, entry.line, "CFG-COMPOSE-SYS-ADMIN", "high", "A Compose service explicitly requests CAP_SYS_ADMIN.",
+                "Remove CAP_SYS_ADMIN and give the service only the capabilities needed for its work.",
+            ))
+        elif option == ("security_opt", _LIST) and entry.value in {"seccomp=unconfined", "seccomp:unconfined"}:
+            findings.append(_finding(
+                path, entry.line, "CFG-COMPOSE-SECCOMP-OFF", "high",
+                "A Compose service explicitly disables seccomp confinement.",
+                "Remove the unconfined setting to use the default profile or select an approved custom profile.",
+            ))
+    findings.extend(_node_tls_finding(path, entry.line) for entry in node_tls.values() if entry is not None)
     return findings
 
 
+def _kubernetes_node_tls(path: str, entries: list[_Entry], prefix: tuple[str, ...]) -> list[Finding]:
+    env_items: dict[tuple[int, ...], dict[str, _Entry]] = {}
+    for entry in entries:
+        option = entry.path[len(prefix):]
+        if entry.path[:len(prefix)] != prefix or option[:-1] not in _CONTAINER_ENV or len(entry.list_items) != 2:
+            continue
+        if option[-1] in {"name", "value", "valueFrom"}:
+            env_items.setdefault(entry.list_items, {})[option[-1]] = entry
+    settings: dict[int, _Entry | None] = {}
+    for (container, _), fields in env_items.items():
+        name = fields.get("name")
+        if name is None or name.opaque or name.value != _NODE_TLS:
+            continue
+        value = fields.get("value")
+        reference = fields.get("valueFrom")
+        literal_zero = value is not None and not value.opaque and value.raw in {'"0"', "'0'"}
+        settings[container] = value if literal_zero and (reference is None or reference.raw in _YAML_NULL) else None
+    return [_node_tls_finding(path, entry.line) for entry in settings.values() if entry is not None]
+
+
 def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
-    header = {entry.path[0]: entry.value for entry in entries if len(entry.path) == 1}
+    header = {entry.path[0]: entry.value for entry in entries if len(entry.path) == 1 and not entry.opaque}
     if header.get("apiVersion", "").split("/", 1)[0] not in {"v1", "apps", "batch"}:
         return []
     prefix = _KUBE_SPEC.get(header.get("kind", ""))
     if prefix is None:
         return []
-    findings = []
+    findings = scan_aspnet_kubernetes(path, entries, prefix)
+    findings.extend(_kubernetes_node_tls(path, entries, prefix))
+    windows = any(entry.path == (*prefix, "os", "name") and entry.value == "windows" and not entry.opaque
+                  for entry in entries)
     for entry in entries:
-        if entry.path[:len(prefix)] != prefix:
+        if entry.opaque or entry.path[:len(prefix)] != prefix:
             continue
         option = entry.path[len(prefix):]
         value = entry.value.lower()
@@ -173,6 +339,13 @@ def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
             findings.append(_finding(
                 path, entry.line, "CFG-KUBE-HOST-PATH", "high", "A Kubernetes workload mounts a host filesystem path.",
                 "Replace the hostPath volume with dedicated storage; restrict exceptions via admission policy.",
+            ))
+        elif (not windows and option == ("securityContext", "seccompProfile", "type")
+              and entry.value == "Unconfined"):
+            findings.append(_finding(
+                path, entry.line, "CFG-KUBE-SECCOMP-OFF", "high",
+                "A Kubernetes pod explicitly selects an unconfined default seccomp profile.",
+                "Use RuntimeDefault or a reviewed localhost seccomp profile.",
             ))
         elif option[:3] in _CONTAINER_SECURITY:
             if option[3:] == ("privileged",) and value == "true":
@@ -190,12 +363,20 @@ def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
                     path, entry.line, "CFG-KUBE-SECCOMP-OFF", "high", "A Kubernetes container explicitly disables seccomp confinement.",
                     "Use RuntimeDefault or a reviewed localhost seccomp profile.",
                 ))
+            elif not windows and option[3:] == ("capabilities", "add", _LIST) and entry.value in _SYS_ADMIN:
+                findings.append(_finding(
+                    path, entry.line, "CFG-KUBE-SYS-ADMIN", "high",
+                    "A Kubernetes container explicitly requests CAP_SYS_ADMIN.",
+                    "Remove CAP_SYS_ADMIN and apply an appropriate Pod Security Standard.",
+                ))
     return findings
 
 
 def _workflow(path: str, entries: list[_Entry]) -> list[Finding]:
     findings = []
     for entry in entries:
+        if entry.opaque:
+            continue
         option = entry.path
         job_key = len(option) == 3 and option[0] == "jobs"
         if (option == ("permissions",) or job_key and option[-1] == "permissions") and entry.value == "write-all":
@@ -223,6 +404,28 @@ def _workflow(path: str, entries: list[_Entry]) -> list[Finding]:
     return findings
 
 
+def _docker_env_disables_node_tls(arguments: str, escape: str) -> bool:
+    lexer = shlex(arguments, posix=True)
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    lexer.escape = escape
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    if not words:
+        return False
+    if "=" not in words[0]:
+        return words == [_NODE_TLS, "0"]
+    settings = {}
+    for word in words:
+        name, separator, value = word.partition("=")
+        if not name or not separator:
+            return False
+        settings[name] = value
+    return settings.get(_NODE_TLS) == "0"
+
+
 def _dockerfile(path: str, text: str) -> list[Finding]:
     findings = []
     combined = ""
@@ -230,6 +433,7 @@ def _dockerfile(path: str, text: str) -> list[Finding]:
     final_user = None
     pending_heredocs: list[str] = []
     escape = "\\"
+    inside_stage = False
     for lineno, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
         if pending_heredocs:
@@ -254,8 +458,11 @@ def _dockerfile(path: str, text: str) -> list[Finding]:
         name, arguments = parts[0].upper(), parts[1]
         if name == "FROM":
             final_user = None
+            inside_stage = True
         elif name == "USER":
             final_user = (first_line, arguments)
+        elif name == "ENV" and inside_stage and _docker_env_disables_node_tls(arguments, escape):
+            findings.append(_node_tls_finding(path, first_line))
         elif name == "RUN":
             flags = re.match(r"(?:--\S+\s+)*", arguments).group()
             if "--security=insecure" in flags.split():
@@ -338,7 +545,7 @@ def _dotenv(path: str, text: str) -> list[Finding]:
     return []
 
 
-def _php_ini(path: str, text: str) -> list[Finding]:
+def _php_ini(path: str, text: str, *, system: bool) -> list[Finding]:
     settings = {}
     conditional = False
     continuing = False
@@ -372,27 +579,71 @@ def _php_ini(path: str, text: str) -> list[Finding]:
         value, lineno = settings.get(name, (None, 0))
         if value in unsafe_values:
             findings.append(_finding(path, lineno, rule, "medium", message, remediation))
+    if system:
+        enabled = {"1", "on", "yes", "true"}
+        include, lineno = settings.get("allow_url_include", (None, 0))
+        fopen, _ = settings.get("allow_url_fopen", (None, 0))
+        if include in enabled and fopen in enabled:
+            findings.append(_finding(
+                path, lineno, "CFG-PHP-URL-INCLUDE-ENABLED", "high",
+                "This PHP configuration explicitly enables both settings needed for URL-aware includes.",
+                "Disable allow_url_include and load executable code only from trusted deployment files.",
+            ))
     return findings
+
+
+def _flow_root_line(text: str) -> int | None:
+    # The shared parser has no entry to mark opaque for a root flow mapping.
+    root_pending = True
+    for number, raw in enumerate(text.splitlines(), 1):
+        content = raw.strip()
+        if not content or content.startswith(("#", "%")):
+            continue
+        if raw == "---" or raw.startswith(("--- ", "---\t")):
+            root_pending = True
+            content = content[3:].lstrip()
+            if not content or content.startswith("#"):
+                continue
+        if root_pending and content.startswith("{"):
+            return number
+        root_pending = False
+    return None
 
 
 def scan_config(path: str, text: str) -> list[Finding]:
     """Check explicit configuration settings, without loading or running the project."""
     filename = PurePosixPath(path.replace("\\", "/").lower())
     basename = filename.name
+    if basename == "androidmanifest.xml":
+        return scan_android(path, text)
+    if basename in {".yarnrc.yml", "elasticsearch.yml"} and (line := _flow_root_line(text)) is not None:
+        return [_finding(path, line, "SCAN.INPUT.INCOMPLETE", "medium",
+                         "This YAML configuration uses a root flow mapping that could not be inspected.",
+                         "Inspect the effective settings or provide a copy written as a block mapping.")]
+    if basename in PACKAGE_FILES:
+        return scan_package_config(path, text, _yaml_documents)
+    if basename in SERVICE_FILES:
+        return scan_service_config(path, text, _yaml_documents)
     if basename in {".env", ".env.prod", ".env.production"}:
         return _dotenv(path, text)
     if basename in {".user.ini", "php.ini", "php.ini-production"}:
-        return _php_ini(path, text)
+        return _php_ini(path, text, system=basename != ".user.ini")
     if basename == "dockerfile" or basename.startswith("dockerfile.") or basename.endswith(".dockerfile"):
         return _dockerfile(path, text)
+    if basename == "daemon.json":
+        return scan_docker_daemon(path, text)
     if basename == "sshd_config" or (filename.parent.name == "sshd_config.d" and filename.suffix == ".conf"):
         return _sshd(path, text)
-    if filename.suffix not in {".yml", ".yaml"}:
+    yaml = filename.suffix in {".yml", ".yaml"}
+    if not yaml and filename.suffix != ".properties":
         return []
+    documents = _yaml_documents(text, keep_opaque=True) if yaml else []
+    findings = scan_spring_config(path, text, lambda _: documents) if basename.startswith("application") else []
     if _COMPOSE.fullmatch(basename):
         handler = _compose
     elif filename.parent.parts[-2:] == (".github", "workflows"):
         handler = _workflow
     else:
         handler = _kubernetes
-    return [finding for document in _yaml_documents(text) for finding in handler(path, document)]
+    findings.extend(finding for document in documents for finding in handler(path, document))
+    return findings

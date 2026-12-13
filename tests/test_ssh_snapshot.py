@@ -33,6 +33,22 @@ class OpenSSHSnapshotChecks(unittest.TestCase):
             self.assertEqual(check_ssh_snapshot(snapshot(permitrootlogin=root)), [])
         self.assertEqual(rules(snapshot(permitrootlogin="yes")), [("SSH-SNAPSHOT-ROOT-LOGIN", "high", 1)])
 
+    def test_quiet_auth_logging_reports_effective_value_on_both_platforms(self):
+        for platform in (None, "unix", "windows"):
+            with self.subTest(platform=platform):
+                settings = snapshot(loglevel="QUIET", kbdinteractiveauthentication="no")
+                findings = check_ssh_snapshot(settings, platform=platform)
+                self.assertEqual([(item.rule, item.severity, item.line) for item in findings],
+                                 [("SSH-SNAPSHOT-AUTH-LOGGING-OFF", "medium", 16)])
+
+    def test_log_level_default_legacy_and_invalid_values(self):
+        for value in (None, "info", "VERBOSE", "debug2", "ERROR"):
+            with self.subTest(value=value):
+                self.assertEqual(rules(snapshot(loglevel=value)), [])
+        self.assertEqual(rules(snapshot(loglevel="unknown")), [("SSH-SNAPSHOT-INCOMPLETE", "medium", 1)])
+        with self.assertRaises(ValueError):
+            check_ssh_snapshot(snapshot(loglevel="INFO") + "\nLogLevel QUIET")
+
     def test_password_alternatives_and_required_second_method(self):
         for methods in ("any", "password", "publickey password", "publickey,password password"):
             self.assertEqual(rules(snapshot(passwordauthentication="yes", authenticationmethods=methods)),
@@ -58,7 +74,8 @@ class OpenSSHSnapshotChecks(unittest.TestCase):
         self.assertFalse(rules(snapshot(permituserenvironment="LANG,LC_*")))
 
     def test_remote_forwarding_requires_all_relevant_settings(self):
-        enabled = {"disableforwarding": "no", "gatewayports": "clientspecified", "allowtcpforwarding": "remote", "permitlisten": "any"}
+        enabled = {"disableforwarding": "no", "gatewayports": "clientspecified", "allowtcpforwarding": "remote",
+                   "permitlisten": "any", "x11forwarding": "no", "x11uselocalhost": "yes"}
         self.assertEqual(rules(snapshot(**enabled)), [("SSH-SNAPSHOT-REMOTE-FORWARD", "medium", 8)])
         for key, value in (("disableforwarding", "yes"), ("gatewayports", "no"), ("allowtcpforwarding", "local"),
                            ("permitlisten", "none"), ("permitlisten", "localhost:8443")):
