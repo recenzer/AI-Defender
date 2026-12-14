@@ -10,6 +10,7 @@ import sys
 import tarfile
 import zipfile
 
+from .analyzer_assets import analyzer_path, current_assets
 from .fileio import is_link
 from .scan_control import checkpoint, current_cancel
 from .updates import installation_root
@@ -68,28 +69,45 @@ class ToolError(Exception):
     """Report only fixed cause identifiers. Paths and tool output may contain secrets."""
 
 
-def macos_managed_tools_dir() -> Path:
-    from .macos_tools import ASSETS, MAC_NAMES
-
-    arch = platform.machine().lower()
-    pins = "".join(ASSETS[arch, key].sha256 for key in MAC_NAMES) if arch in {"arm64", "x86_64"} else arch
+def managed_tools_dir() -> Path:
+    assets = current_assets()
+    if not assets:
+        raise ToolError("platform")
+    pins = "".join(asset.sha256 for asset in assets.values())
     edition = hashlib.sha256(pins.encode("ascii")).hexdigest()[:12]
-    return Path.home() / "Library" / "Application Support" / "AI-Defender" / f"managed-tools-{edition}"
+    if sys.platform == "darwin":
+        data = Path.home() / "Library" / "Application Support"
+        application = "AI-Defender"
+    elif sys.platform == "win32":
+        configured = Path(os.environ.get("LOCALAPPDATA", ""))
+        data = configured if configured.is_absolute() else Path.home() / "AppData" / "Local"
+        application = "AI-Defender"
+    else:
+        configured = Path(os.environ.get("XDG_DATA_HOME", ""))
+        data = configured if configured.is_absolute() else Path.home() / ".local" / "share"
+        application = "ai-defender"
+    return data / application / f"managed-tools-{edition}"
 
 
-def tools_dir() -> Path:
+def bundled_tools_dir() -> Path:
     if "AIDEFENDER_TOOLS_DIR" in os.environ:
         return Path(os.environ["AIDEFENDER_TOOLS_DIR"])
     if getattr(sys, "frozen", False):
         executable = Path(sys.executable)
         if sys.platform == "darwin" and executable.parent.name == "MacOS" and executable.parents[2].suffix == ".app":
-            managed = macos_managed_tools_dir()
-            if managed.is_dir():
-                return managed
             adjacent = executable.parents[3] / "tools"
-            return adjacent if adjacent.is_dir() else managed.with_name("tools")
+            fallback = Path.home() / "Library" / "Application Support" / "AI-Defender" / "tools"
+            return adjacent if adjacent.is_dir() else fallback
         return installation_root(executable) / "tools"
     return Path(__file__).resolve().parents[1] / "build" / "tools"
+
+
+def tools_dir() -> Path:
+    if "AIDEFENDER_TOOLS_DIR" not in os.environ and getattr(sys, "frozen", False) and current_assets():
+        managed = managed_tools_dir()
+        if managed.is_dir():
+            return managed
+    return bundled_tools_dir()
 
 
 def platform_tool(key: str) -> ToolFile:
@@ -98,17 +116,15 @@ def platform_tool(key: str) -> ToolFile:
         native = NATIVE_SITE_NODE.get((sys.platform, platform.machine().lower()))
         if native is not None:
             return replace(tool, filename="node", size=native[0], sha256=native[1])
-    if sys.platform == "darwin":
-        from .macos_tools import ASSETS, MAC_NAMES
-
-        arch = platform.machine().lower()
-        asset = ASSETS.get((arch, key))
-        macos_major = platform.mac_ver()[0].partition(".")[0]
-        minimum = 13 if key == "osv" else 15 if key == "hadolint" else 0
-        if asset is not None:
+    asset = current_assets().get(key)
+    if asset is not None:
+        if sys.platform == "darwin":
+            macos_major = platform.mac_ver()[0].partition(".")[0]
+            minimum = 13 if key == "osv" else 15 if key == "hadolint" else 0
             if macos_major.isdecimal() and int(macos_major) < minimum:
                 raise ToolError("platform")
-            return replace(tool, filename=MAC_NAMES[key], size=asset.binary_size or 0, sha256=asset.binary_sha256 or "")
+        filename = analyzer_path(Path(), key, sys.platform).name
+        return replace(tool, filename=filename, size=asset.binary_size or 0, sha256=asset.binary_sha256 or "")
     if tool.filename.endswith(".exe") and sys.platform != "win32":
         raise ToolError("platform")
     return tool
@@ -123,7 +139,9 @@ def verified_tool(key: str) -> Path:
             embedded = contents / "Resources" / "site" / tool.filename
             if embedded.parent.is_dir():
                 return _verified_path(embedded, key, tool)
-    base = tools_dir()
+    base = bundled_tools_dir() if key in SITE_FILES else tools_dir()
+    if key == "csp" and not (base / tool.filename).is_file():
+        base = bundled_tools_dir()
     if key == "osv" or key in LOCAL_FILES:
         base /= key
     elif key in SITE_FILES:
@@ -153,18 +171,18 @@ def _verified_path(path: Path, key: str, tool: ToolFile) -> Path:
         info = path.lstat()
         size, expected_digest = tool.size, tool.sha256
         if not size:
-            from .macos_archive import archive_binary
-            from .macos_tools import ASSETS
+            from .analyzer_archive import archive_binary
 
-            asset = ASSETS[platform.machine().lower(), key]
-            archive = tools_dir() / ".macos-assets" / asset.url.rsplit("/", 1)[1]
+            asset = current_assets()[key]
+            directory = ".macos-assets" if sys.platform == "darwin" else ".analyzer-assets"
+            archive = tools_dir() / directory / asset.url.rsplit("/", 1)[1]
             if any(is_link(parent.lstat()) for parent in archive.parents):
                 raise ToolError("untrusted")
             with archive_binary(archive, asset) as (source, size):
                 expected_digest = _digest(source)
         if (is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size != size
-                or (sys.platform != "win32" and (key == "node" or sys.platform == "darwin"
-                    and key in {"ruff", "hadolint", "osv", "zizmor", "trivy"}) and not os.access(path, os.X_OK))):
+                or (sys.platform != "win32" and (key == "node" or key in current_assets())
+                    and not os.access(path, os.X_OK))):
             raise ToolError("untrusted")
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):

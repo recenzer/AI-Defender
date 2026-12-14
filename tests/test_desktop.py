@@ -151,7 +151,7 @@ class NativeDesktop(unittest.TestCase):
             calls.append("scan")
             return Scan(scanned=1)
 
-        setup = self.desktop.macos_setup
+        setup = self.desktop.analyzer_setup
         with TemporaryDirectory() as folder, \
                 patch.object(setup, "should_offer", side_effect=(True, False)), \
                 patch.object(setup, "install", side_effect=prepare), \

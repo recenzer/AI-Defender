@@ -3,8 +3,6 @@ name: Linux release archive
 on:
   pull_request:
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -14,7 +12,6 @@ env:
 
 jobs:
   build:
-    if: github.event_name != 'release' || github.event.release.prerelease == false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -24,24 +21,20 @@ jobs:
       - name: Check out the candidate revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.event.release.tag_name || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Build on Debian 12
         id: build
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP:/out" -w /source \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/source \
-            -e RELEASE_TAG "$BUILD_IMAGE" bash -euo pipefail -c '
+            "$BUILD_IMAGE" bash -euo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends libtcl8.6 libtk8.6 git binutils
               python -c "import tkinter"
-              version=$(python -B -m aidefender --version)
-              if [[ -n "$RELEASE_TAG" ]]; then test "$RELEASE_TAG" = "v$version"; fi
               python -B scripts/build.py --output /out/ad-linux-release
             '
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -121,8 +114,6 @@ jobs:
     needs: [build, compatibility]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Download the tested archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -138,35 +129,3 @@ jobs:
           path: ${{ runner.temp }}/ad-linux-release
           if-no-files-found: error
           compression-level: 0
-
-  publish:
-    if: github.event_name == 'release'
-    needs: verified-candidate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Download the verified candidate
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          artifact-ids: ${{ needs.verified-candidate.outputs.artifact-id }}
-          path: ${{ runner.temp }}/ad-linux-release
-
-      - name: Attach the archive and checksum when absent
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/ad-linux-release"
-          archive="AI-Defender-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
-          sha256sum --check "$archive.sha256"
-          assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)
-          count=$(jq --arg archive "$archive" \
-            '[.assets[] | select(.name == $archive or .name == ($archive + ".sha256"))] | length' <<< "$assets")
-          case "$count" in
-            2) echo "Both Linux release files already exist." ;;
-            1) echo "Only one Linux release file exists. Review the existing release assets." >&2; exit 1 ;;
-            0) gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY" ;;
-          esac

@@ -82,15 +82,15 @@ jobs:
           export HOME="$(cd "$RUNNER_TEMP" && pwd -P)/ad-desktop-home"
           mkdir -p "$HOME"
           python -B - <<'PY'
-          from aidefender.macos_setup import install
+          from aidefender.analyzer_setup import install
           install(lambda name: print(name, flush=True))
           PY
           AIDEFENDER_TOOLS_DIR="$(python -B - <<'PY'
-          from aidefender.tool_files import macos_managed_tools_dir, verified_tool
+          from aidefender.tool_files import managed_tools_dir, verified_tool
           from aidefender.macos_tools import MAC_NAMES
-          from aidefender.macos_setup import _complete
+          from aidefender.analyzer_setup import _complete
           from os import environ
-          directory = macos_managed_tools_dir()
+          directory = managed_tools_dir()
           assert _complete(directory)
           environ['AIDEFENDER_TOOLS_DIR'] = str(directory)
           for key in MAC_NAMES:

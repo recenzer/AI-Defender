@@ -9,6 +9,11 @@ on:
       - 'scripts/**'
       - 'pyproject.toml'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a release containing the four tested installers
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,8 +53,9 @@ jobs:
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: windows-setup-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ad-windows/
+          name: windows-setup
+          path: ${{ runner.temp }}/ad-windows/*-Setup.exe*
+          overwrite: true
           if-no-files-found: error
           compression-level: 0
 
@@ -86,13 +92,12 @@ jobs:
           python -B scripts/verify_macos.py "$RUNNER_TEMP/ad-macos/"*.dmg --screenshot "$RUNNER_TEMP/ad-macos/window.png"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: macos-dmg-${{ matrix.arch }}-${{ github.run_attempt }}
+          name: macos-dmg-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/ad-macos/*.dmg
             ${{ runner.temp }}/ad-macos/*.dmg.sha256
-            ${{ runner.temp }}/ad-macos/*.zip
-            ${{ runner.temp }}/ad-macos/*.zip.sha256
             ${{ runner.temp }}/ad-macos/window.png
+          overwrite: true
           if-no-files-found: error
           compression-level: 0
 
@@ -123,10 +128,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: upload
         with:
-          name: linux-appimage-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/ad-linux/*.AppImage*
-            ${{ runner.temp }}/ad-linux/*.tar.gz*
+          name: linux-appimage
+          path: ${{ runner.temp }}/ad-linux/*.AppImage*
+          overwrite: true
           if-no-files-found: error
           compression-level: 0
 
@@ -179,3 +183,27 @@ jobs:
               cp /release/*.AppImage* /tmp/
               xvfb-run -a python3 -B -X utf8 scripts/verify_installer.py /tmp/*.AppImage
             '
+
+  publish:
+    name: Publish four installers
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main'
+    needs: [windows, macos, linux, linux-compatibility]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: desktop-installer-publication
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: ${{ runner.temp }}/release-assets
+      - name: Verify the allowlist and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/publish_release.py "$RUNNER_TEMP/release-assets" --publish "$GITHUB_REPOSITORY"

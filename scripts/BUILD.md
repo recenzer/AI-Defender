@@ -46,7 +46,7 @@ version="$(.venv/bin/python -B -m aidefender --version)"
 
 The archive contains both native launchers, the bundled Python and Tk runtime, the source revision, and a separate SHA-256 manifest. The verifier extracts it and checks exit codes, JSON, and rule coverage with Python absent from PATH. Add `--desktop` to verify that the desktop launcher opens its main window. Install `xdotool` and use an X11 display or run the verifier under `xvfb-run -a`. On WSL2 with WSLg, run `./AI-Defender` from the extracted directory and check a project on the Windows drive. The website check needs system Node.js 24+. SSH and Docker need Linux OpenSSH. The Windows-only external analyzer binaries and advisory databases are prepared separately.
 
-The Linux release workflow builds the selected commit on pull requests, manual runs and stable releases. It tests the same archive on Debian 12, Debian 13, Ubuntu 24.04, Fedora 45 and Arch Linux before making the verified candidate available as a workflow artifact. Stable release runs also attach the two Linux files if they are absent. [Linux release workflow](../.github/workflows/linux-release.yml)
+The Linux archive workflow builds the selected commit on pull requests and manual runs. It tests the same archive on Debian 12, Debian 13, Ubuntu 24.04, Fedora 45 and Arch Linux before making the verified candidate available as a workflow artifact. [Linux release workflow](../.github/workflows/linux-release.yml)
 
 ## Verify the Windows release
 
@@ -159,3 +159,17 @@ copies the DMG before opening the app on both Mac architectures, and runs the sa
 AppImage in Debian, Ubuntu, Fedora and Arch containers without system Node.
 AppImage uses the release page for updates. The macOS app and Windows setup
 require standard platform trust confirmation when applicable.
+
+## Publish a stable release
+
+Commit the version and changelog, then run **Native desktop installers** on
+`main` with **Publish a release containing the four tested installers** selected.
+Once Windows, both macOS runners and the Linux compatibility matrix pass, the
+workflow creates or resumes a draft for the version in `pyproject.toml`. It
+validates each installer against its build checksum, uploads the four installers,
+checks GitHub's uploaded digests, and publishes the release. GitHub generates
+two source archive links automatically.
+
+Use `python3 -B scripts/publish_release.py path/to/artifacts` to print the
+checked file list locally. Build checksums remain available in the workflow
+artifacts.

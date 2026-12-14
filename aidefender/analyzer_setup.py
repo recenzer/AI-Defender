@@ -1,8 +1,7 @@
-"""Install the desktop's optional macOS analyzers before running a local scan."""
+"""Install the desktop's optional native analyzers before running a local scan."""
 import errno
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -10,16 +9,18 @@ from time import monotonic
 
 from .fileio import is_link
 from .image_audit import database_date
-from .macos_tool_setup import prepare
-from .macos_tools import MAC_NAMES
+from .analyzer_assets import analyzer_path, current_assets
+from .analyzer_downloads import prepare_tools
 from .osv_databases import ECOSYSTEMS, database
 from .scan_control import checkpoint
-from .tool_files import ToolError, macos_managed_tools_dir, tools_dir
+from .tool_files import ToolError, managed_tools_dir, tools_dir
 
 
 def _complete(directory):
-    binaries = (directory / name if key in {"ruff", "hadolint"} else directory / key / name
-                for key, name in MAC_NAMES.items())
+    assets = current_assets()
+    if not assets:
+        return False
+    binaries = (analyzer_path(directory, key, sys.platform) for key in assets)
     cache = directory / "osv" / "cache" / "osv-scalibr"
     return (all(path.is_file() for path in binaries)
             and all((cache / key / filename).is_file()
@@ -28,11 +29,13 @@ def _complete(directory):
                     for filename in ("trivy.db", "metadata.json")))
 
 
+def supported():
+    return getattr(sys, "frozen", False) and bool(current_assets())
+
+
 def should_offer():
-    if (sys.platform != "darwin" or not getattr(sys, "frozen", False)
-            or "AIDEFENDER_TOOLS_DIR" in os.environ or platform.machine() not in {"arm64", "x86_64"}):
-        return False
-    return not _complete(tools_dir())
+    return (supported() and "AIDEFENDER_TOOLS_DIR" not in os.environ
+            and not _complete(tools_dir()))
 
 
 def _trivy_database(trivy, work):
@@ -40,6 +43,10 @@ def _trivy_database(trivy, work):
     config.write_text("{}\n", encoding="utf-8")
     cache = trivy.parent / "cache"
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "TMPDIR": str(work)}
+    if sys.platform == "win32":
+        env.update({key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE") if key in os.environ})
+        env.update(USERPROFILE=str(work), TEMP=str(work), TMP=str(work),
+                   PATH=str(Path(os.environ.get("SYSTEMROOT", "C:/Windows")) / "System32"))
     for key in ("SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
                 "https_proxy", "http_proxy", "no_proxy"):
         if key in os.environ:
@@ -49,7 +56,8 @@ def _trivy_database(trivy, work):
     deadline = monotonic() + 600
     checkpoint()
     with subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
         try:
             while child.poll() is None:
                 checkpoint()
@@ -69,7 +77,7 @@ def _trivy_database(trivy, work):
 
 
 def install(progress):
-    target = macos_managed_tools_dir()
+    target = managed_tools_dir()
     for directory in reversed(target.parents):
         try:
             if is_link(directory.lstat()) or not directory.is_dir():
@@ -83,13 +91,13 @@ def install(progress):
     with TemporaryDirectory(prefix=".download-", dir=target.parent) as temp:
         work = Path(temp)
         tools = work / "tools"
-        prepare(platform.machine(), MAC_NAMES, tools, progress=progress)
+        prepare_tools(sys.platform, current_assets(), tools, progress=progress)
         for ecosystem in ECOSYSTEMS:
             checkpoint()
             progress(f"OSV · {ecosystem}")
             database(None, tools / "osv", ecosystem)
         progress("Trivy · база образов")
-        _trivy_database(tools / "trivy" / MAC_NAMES["trivy"], work)
+        _trivy_database(analyzer_path(tools, "trivy", sys.platform), work)
         checkpoint()
         if not _complete(tools):
             raise ToolError("incomplete")
