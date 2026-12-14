@@ -63,20 +63,18 @@ def coalesce_dependencies(findings):
         if not isinstance(item, DependencyFinding) or not item.rule.startswith(("OSV-", "TRIVY-")):
             output.append(item)
             continue
-        advisory = item.rule.split("-", 1)[1]
+        engine, advisory = item.rule.split("-", 1)
+        item = replace(item, sources=tuple(sorted(set(item.sources) | {engine.lower()})))
         key = (item.ecosystem, item.package, item.version, advisory)
         existing = packages.get(key)
         if existing is None:
             packages[key] = item
             continue
-        sources = {existing.rule.split("-", 1)[0], item.rule.split("-", 1)[0]}
+        sources = tuple(sorted(set(existing.sources + item.sources)))
         paths = tuple(sorted(set((existing.locations or (existing.path,)) + (item.locations or (item.path,)))))
         preferred = existing if existing.rule.startswith("OSV-") else item
         remediation = existing.remediation if existing.rule.startswith("TRIVY-") else item.remediation
-        message = preferred.message
-        if len(sources) == 2 and "Trivy" not in message:
-            message += " Эту же версию нашёл Trivy в образе."
-        packages[key] = replace(preferred, path=paths[0], locations=paths, message=message, remediation=remediation,
+        packages[key] = replace(preferred, path=paths[0], locations=paths, sources=sources, remediation=remediation,
                                 severity=max(existing.severity, item.severity, key=SEVERITY.__getitem__),
                                 context=tuple(sorted(set(existing.context + item.context))),
                                 fixed_versions=tuple(sorted(set(existing.fixed_versions + item.fixed_versions)))[:6])

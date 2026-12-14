@@ -1,6 +1,6 @@
 """Report data shared by the independent checks."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 SEVERITY = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -13,6 +13,7 @@ class Finding:
     line: int
     message: str
     remediation: str
+    sources: tuple[str, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

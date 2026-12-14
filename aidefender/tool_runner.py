@@ -1,5 +1,6 @@
 """Run a fixed set of local linters on bounded, anonymous copies of already-read files."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -7,6 +8,10 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
+
+from .process_memory import resident_memory
+from .scan_control import checkpoint, current_cancel, ScanCancelled
 
 from .tool_files import ToolError, verified_tool
 from .tool_rules import ToolRun, make_finding, rule_ids
@@ -27,7 +32,7 @@ def _unique(items):
 
 
 def run_json(args, directory, *, allowed=(0,), timeout=15, input_stream=None,
-             object_output=False, return_status=False, max_output=None, env_extra=None):
+             object_output=False, return_status=False, max_output=None, env_extra=None, max_rss=None):
     """Bound time and output, avoid shell expansion and ignore user/project tool settings."""
     env = {key: value for key, value in os.environ.items()
            if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TMP", "TEMP"}}
@@ -46,6 +51,7 @@ def run_json(args, directory, *, allowed=(0,), timeout=15, input_stream=None,
         except OSError:
             return
 
+    checkpoint()
     source = subprocess.DEVNULL if input_stream is None else input_stream
     with subprocess.Popen(args, shell=False, stdin=source, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, cwd=directory, env=env, bufsize=0,
@@ -53,12 +59,31 @@ def run_json(args, directory, *, allowed=(0,), timeout=15, input_stream=None,
         reader = Thread(target=drain, daemon=True)
         reader.start()
         try:
-            child.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            if current_cancel.get() is None and max_rss is None:
+                child.wait(timeout=timeout)
+            else:
+                deadline = monotonic() + timeout
+                with resident_memory(child.pid) if max_rss else nullcontext() as read_memory:
+                    while True:
+                        checkpoint()
+                        if max_rss and read_memory() > max_rss:
+                            raise ToolError("memory_limit")
+                        left = deadline - monotonic()
+                        if left <= 0:
+                            raise subprocess.TimeoutExpired(args, timeout)
+                        try:
+                            child.wait(timeout=min(0.1, left))
+                            checkpoint()
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+        except (ScanCancelled, ToolError, subprocess.TimeoutExpired) as error:
             child.kill()
             child.wait()
             reader.join(1)
-            raise ToolError("timeout") from None
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise ToolError("timeout") from None
+            raise
         reader.join(1)
         if reader.is_alive() or len(output) > max_output:
             raise ToolError("output_limit")

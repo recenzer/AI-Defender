@@ -7,6 +7,7 @@ from time import monotonic
 from zipfile import BadZipFile, ZipFile
 
 from .fileio import open_regular
+from .scan_control import checkpoint
 from .tool_files import ToolError
 
 
@@ -73,6 +74,7 @@ def ubuntu_chunks(source, scratch, packages, deadline):
             if len(members) > MAX_MEMBERS:
                 raise ToolError("osv_ubuntu_limit")
             for info in members:
+                checkpoint()
                 if monotonic() >= deadline:
                     raise ToolError("timeout")
                 if info.is_dir():

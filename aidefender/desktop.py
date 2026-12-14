@@ -1,25 +1,28 @@
 """Desktop interface for read-only project and server checks."""
 
 from dataclasses import replace
+import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 import tkinter as tk
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, messagebox, ttk
 
-from . import __version__
+from . import __version__, updates
 from .app_icon import shield_png
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
 from .nuclei_report import read_report
 from .reports import ReportGroup, _report_site, _SECTIONS, _report, _report_server, _server_label, _show_path
 from .scan import scan_project
+from .scan_control import checkpoint, scan_cancellation, ScanCancelled
 from .scan_diff import comparison
 from .server_check import check_site, ServerTarget, check_server, selected_target, validate_identity_file
 from .tool_files import local_analyzers_prepared, tools_dir
 from .tool_reports import TOOL_NAMES, _report_nuclei
+from .update_dialog import UpdateManager
 
 
 _SSH_HELP = (
@@ -183,6 +186,7 @@ class _Window:
         self.clipboard_text = ""
         self.last_folder = None
         self.project_baseline = None
+        self.project_cancel = None
         self.running = False
         self.current = "project"
         self.copy_timer = self.poll_timer = self.fit_timer = None
@@ -215,6 +219,7 @@ class _Window:
         self.extra_option.grid(row=0, column=3, sticky="e")
         self.extra_tooltip = _Tooltip(self.extra_option, _EXTENDED_HELP)
         self.extra_option.bind("<F1>", lambda _: self.extra_tooltip.show())
+        self.updater = UpdateManager(root, header, lambda: self.running)
 
         self.tabs = ttk.Notebook(body)
         self.tabs.grid(row=1, column=0, sticky="ew")
@@ -242,9 +247,16 @@ class _Window:
         self.copy.grid(row=0, column=1, sticky="e", padx=(8, 0))
         self.summary = ttk.Label(body, style="Subtle.TLabel", width=1)
         self.summary.grid(row=4, column=0, sticky="ew", pady=(2, 2))
-        self.progress = ttk.Progressbar(body, mode="indeterminate")
-        self.progress.grid(row=5, column=0, sticky="ew", pady=(6, 0))
-        self.progress.grid_remove()
+        self.progress_row = ttk.Frame(body)
+        self.progress_row.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        self.progress_row.columnconfigure(0, weight=1)
+        self.progress_row.grid_remove()
+        self.progress = ttk.Progressbar(self.progress_row, mode="indeterminate")
+        self.progress.grid(row=0, column=0, sticky="ew")
+        self.cancel_scan = ttk.Button(self.progress_row, text="Отменить", style="Hint.TButton",
+                                      command=self._cancel_project_scan)
+        self.cancel_scan.grid(row=0, column=1, padx=(8, 0))
+        self.cancel_scan.grid_remove()
 
         panel = ttk.Frame(body, style="Panel.TFrame")
         panel.grid(row=6, column=0, sticky="nsew", pady=(10, 0))
@@ -266,6 +278,7 @@ class _Window:
         root.bind("<Escape>", lambda _: self._hide_tips())
         body.bind("<Configure>", self.wrap_labels)
         self._change_page()
+
 
     def _site_form(self):
         self.site.columnconfigure(0, weight=1)
@@ -444,6 +457,9 @@ class _Window:
 
     def _cancel_timers(self, event):
         if event.widget is self.root:
+            self.updater.close()
+            if self.project_cancel is not None:
+                self.project_cancel.set()
             for timer in (self.copy_timer, self.poll_timer, self.fit_timer):
                 if timer is not None:
                     self.root.after_cancel(timer)
@@ -525,7 +541,7 @@ class _Window:
         self.again.grid()
         self.project_hint.configure(text="Перепроверка сравнивает отчёты.")
         self._schedule_fit()
-        self.start_check(_show_path(str(path)), "Проверяю файлы…", self.scan, path)
+        self.start_check(_show_path(str(path)), "Проверяю файлы…", self.scan, path, cancellable=True)
 
     def read_server_target(self):
         if self.running:
@@ -594,10 +610,17 @@ class _Window:
         if not busy:
             self._settings_changed()
 
-    def start_check(self, label, title, worker, target, total=0, *, summary=None):
+    def _cancel_project_scan(self):
+        if self.project_cancel is not None:
+            self.project_cancel.set()
+            self.summary.configure(text="Останавливаю проверку…")
+            self.cancel_scan.state(["disabled"])
+
+    def start_check(self, label, title, worker, target, total=0, *, summary=None, cancellable=False):
         if self.running:
             return
         self.running = True
+        self.project_cancel = Event() if cancellable else None
         self.using_extra = self.extended.get()
         self._hide_tips()
         self._controls(True)
@@ -607,13 +630,16 @@ class _Window:
         if summary is None:
             summary = f"Получено ответов 0 из {total}" if total else "Читаю доступные файлы…"
         self._display(label, title, summary, "", ready=False)
-        self.progress.grid()
+        self.progress_row.grid()
+        if cancellable:
+            self.cancel_scan.state(["!disabled"])
+            self.cancel_scan.grid()
         if total:
             self.progress.configure(mode="determinate", value=0, maximum=total)
         else:
             self.progress.configure(mode="indeterminate", value=0, maximum=100)
             self.progress.start(18)
-        Thread(target=worker, args=(target,), daemon=True).start()
+        Thread(target=worker, args=(target,), daemon=not cancellable).start()
         self.poll_timer = self.root.after(40, self.poll)
 
     def scan(self, path: Path):
@@ -635,7 +661,9 @@ class _Window:
                 options.update(osv=True, tool_progress=tool_progress)
             if local_analyzers_prepared():
                 options.update(local_analyzers=True, tool_progress=tool_progress)
-            scan = scan_project(path, progress=progress, **options)
+            with scan_cancellation(self.project_cancel):
+                scan = scan_project(path, progress=progress, **options)
+                checkpoint()
             result = _report(scan, fold_dependencies=True)
             key = path.resolve(), tuple(sorted(name for name in options if name != "tool_progress"))
             previous = self.project_baseline
@@ -644,6 +672,8 @@ class _Window:
                 result = (*result[:2], (*delta, *result[2]))
             if not scan.incomplete:
                 self.project_baseline = key, scan
+        except ScanCancelled:
+            result = ("Проверка отменена", "Можно повторить проверку этой папки.", "")
         except Exception:
             # Do not echo paths, credentials or tracebacks from untrusted inputs.
             result = ("Проверка неполная", "Не удалось проверить папку",
@@ -669,6 +699,8 @@ class _Window:
             except Empty:
                 self.poll_timer = self.root.after(50, self.poll)
                 return
+            if kind != "done" and self.project_cancel is not None and self.project_cancel.is_set():
+                continue
             if kind == "files":
                 self.summary.configure(text=f"Прочитано файлов {data[0]}   ·   Замечаний {data[1]}")
             elif kind == "tool":
@@ -682,7 +714,9 @@ class _Window:
                 self.set_details("\n\n".join(f"{_SECTIONS[key]}  ·  {value}" for key, value in self.partial.items()))
             else:
                 self.progress.stop()
-                self.progress.grid_remove()
+                self.progress_row.grid_remove()
+                self.cancel_scan.grid_remove()
+                self.project_cancel = None
                 self.running = False
                 self._controls(False)
                 self.history[self.current] = self.active_label, *data
@@ -801,10 +835,40 @@ class _Window:
 
 
 def main() -> None:
+    args = sys.argv[1:]
+    frozen = getattr(sys, "frozen", False)
+    executable = Path(sys.executable)
+    if frozen and len(args) == 5 and args[0] == "--finish-update":
+        try:
+            updates.finish_replacement(executable, Path(args[2]), int(args[1]), args[3], args[4])
+        except Exception as error:
+            root = tk.Tk()
+            root.withdraw()
+            text = "Не удалось заменить сборку. Проверь доступ к папке программы и закрой другие окна AI-Defender."
+            if isinstance(error, updates.UpdateError) and str(error).startswith("recovery:"):
+                text = "Не удалось вернуть часть файлов. Резервная копия находится по пути:\n" + str(error)[9:]
+            if isinstance(error, updates.UpdateError) and str(error) in {"busy", "changed"}:
+                text = "Сборка уже обновляется или изменилась. Открой приложение и снова проверь обновления."
+            messagebox.showerror("Обновление AI-Defender", text, parent=root)
+            root.destroy()
+        return
+
     root = tk.Tk()
     window = _Window(root)
-    if len(sys.argv) > 1 and sys.argv[1]:
-        root.after_idle(window.start_input, Path(sys.argv[1]))
+    if frozen and len(args) == 4 and args[0] == "--update-complete":
+        def cleanup():
+            try:
+                updates.clean_replacement(executable, Path(args[2]), int(args[1]))
+            except (OSError, ValueError, updates.UpdateError):
+                pass
+
+        Thread(target=cleanup).start()
+        root.after_idle(window.updater.show_notes, __version__, args[3])
+    else:
+        if args and args[0]:
+            root.after_idle(window.start_input, Path(args[0]))
+        if os.environ.get("AIDEFENDER_NO_UPDATE_CHECK") != "1":
+            root.after_idle(lambda: window.updater.check(automatic=True))
     root.mainloop()
 
 

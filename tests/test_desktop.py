@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import threading
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from aidefender import reports, server_check
 from aidefender.guidance_ru import _DETAILS, _SERVER_DETAILS
@@ -106,6 +106,109 @@ class NativeDesktop(unittest.TestCase):
                 return
             sleep(0.01)
         self.fail(f"Timed out while waiting for Tk, errors={self.errors}")
+
+    def test_project_cancel_keeps_previous_complete_baseline(self):
+        marker = threading.Event()
+        previous = object()
+        self.window.project_baseline = previous
+
+        def scan(*args, **kwargs):
+            from aidefender.scan_control import checkpoint, current_cancel
+            marker.set()
+            current_cancel.get().wait(7)
+            checkpoint()
+            self.fail("caption click did not cancel the project scan")
+
+        with TemporaryDirectory() as folder, patch.object(self.desktop, "scan_project", side_effect=scan):
+            self.window.start(Path(folder))
+            self.pump(marker.is_set)
+            self.assertTrue(self.window.cancel_scan.winfo_ismapped())
+            self.window.cancel_scan.invoke()
+            self.pump(lambda: not self.window.running)
+        self.assertEqual(self.window.status.cget("text"), "Проверка отменена")
+        self.assertIs(self.window.project_baseline, previous)
+        self.assertFalse(self.window.cancel_scan.winfo_ismapped())
+
+    def test_update_manager_installs_alongside_and_shows_release_notes(self):
+        updates = self.desktop.updates
+        release = updates.Release("90.0.0", "archive.zip", notes="Описание тестового релиза")
+        launcher = Path("installed") / "AI-Defender.exe"
+        manager = self.window.updater
+        with patch.object(updates, "latest_release", return_value=release), \
+                patch.object(updates, "install_release", return_value=launcher) as install, \
+                patch.object(updates, "launch_update") as launch:
+            with patch.object(self.desktop.sys, "frozen", True, create=True):
+                manager.check(automatic=True)
+                manager.open()
+                self.pump(lambda: manager.action.cget("text") == "Установить")
+            install.assert_not_called()
+            self.assertIn("90.0.0", manager.status.cget("text"))
+            self.assertTrue(manager.options.winfo_ismapped())
+            self.assertEqual(manager.mode.get(), "alongside")
+            manager.action.invoke()
+            self.pump(lambda: manager.action.cget("text") == "Запустить новую версию")
+            install.assert_called_once_with(release, Path(sys.executable), replace=False,
+                                            progress=ANY, cancelled=ANY)
+            launch.assert_not_called()
+            self.assertIn("Что нового", manager.status.cget("text"))
+            self.assertIn(release.notes, manager.notes.get("1.0", "end"))
+            manager.action.invoke()
+            launch.assert_called_once_with(launcher)
+
+    def test_update_progress_and_cancel_return_manager_to_a_retryable_state(self):
+        updates = self.desktop.updates
+        release = updates.Release("90.0.0", "archive.zip", size=4 * 1024**2)
+        manager = self.window.updater
+        manager.release = release
+        allow_cancel = threading.Event()
+
+        def install(*args, progress, cancelled, **kwargs):
+            progress("download", release.size // 2, release.size)
+            if not allow_cancel.wait(8) or not cancelled():
+                raise AssertionError("Cancellation not received")
+            raise updates.UpdateError("cancelled")
+
+        with patch.object(updates, "install_release", side_effect=install), \
+                patch.object(updates, "launch_update") as launch:
+            with patch.object(self.desktop.sys, "frozen", True, create=True):
+                manager.open()
+            manager.action.invoke()
+            self.pump(lambda: "50%" in manager.status.cget("text"))
+            self.assertIn("2.0 из 4.0", manager.status.cget("text"))
+            self.assertTrue(manager.progress.winfo_ismapped())
+            self.assertTrue(manager.action.instate(["disabled"]))
+            manager.close_button.invoke()
+            self.assertIn("Отменяю", manager.status.cget("text"))
+            allow_cancel.set()
+            self.pump(lambda: "отменено" in manager.status.cget("text"))
+            self.assertFalse(manager.progress.winfo_ismapped())
+            self.assertFalse(manager.action.instate(["disabled"]))
+            self.assertEqual(manager.action.cget("text"), "Установить")
+            launch.assert_not_called()
+
+    def test_update_manager_hands_off_replacement_after_scan_finishes(self):
+        updates = self.desktop.updates
+        release = updates.Release("90.0.0", "archive.zip", notes="Что изменилось")
+        launcher = Path("staged") / "AI-Defender.exe"
+        manager = self.window.updater
+        manager.release = release
+        with patch.object(updates, "install_release", return_value=launcher) as install, \
+                patch.object(updates, "launch_update") as launch, patch.object(self.root, "destroy") as close:
+            with patch.object(self.desktop.sys, "frozen", True, create=True):
+                manager.open()
+            manager.mode.set("replace")
+            manager.action.invoke()
+            self.pump(lambda: manager.action.cget("text") == "Заменить и перезапустить")
+            install.assert_called_once_with(release, Path(sys.executable), replace=True,
+                                            progress=ANY, cancelled=ANY)
+            self.window.running = True
+            manager.action.invoke()
+            launch.assert_not_called()
+            self.window.running = False
+            manager.action.invoke()
+            launch.assert_called_once_with(launcher, "--finish-update", str(os.getpid()),
+                                           sys.executable, updates.launcher_digest(Path(sys.executable)), release.notes)
+            close.assert_called_once_with()
 
     def test_site_checks_the_address_without_server_or_import_actions(self):
         from aidefender.tool_rules import ToolRun

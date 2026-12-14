@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +15,7 @@ from aidefender import tool_runner
 from aidefender.model import Finding
 from aidefender.reports import _report
 from aidefender.scan import scan_project
+from aidefender.scan_control import scan_cancellation, ScanCancelled
 from aidefender.tool_files import TOOLS, ToolError, tools_dir, verified_tool
 from aidefender.tool_rules import rule_ids, russian_help
 from aidefender.tool_runner import ProjectTools
@@ -79,6 +82,24 @@ class Boundaries(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "^timeout$"):
                 tool_runner.run_json([sys.executable, "-I", "-B", "-c", "import time; time.sleep(2)"],
                                      folder, timeout=0.1)
+
+    def test_cancel_stops_a_running_local_analyzer(self):
+        cancel = Event()
+        timer = Timer(0.25, cancel.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        started = monotonic()
+        with TemporaryDirectory() as folder, scan_cancellation(cancel):
+            with self.assertRaises(ScanCancelled):
+                tool_runner.run_json([sys.executable, "-I", "-B", "-c", "import time; time.sleep(8)"],
+                                     folder, timeout=9)
+        self.assertLess(monotonic() - started, 5)
+
+    @unittest.skipUnless(sys.platform in {"win32", "linux"}, "native memory sampler")
+    def test_memory_limit_stops_a_running_child(self):
+        with TemporaryDirectory() as folder, self.assertRaisesRegex(ToolError, "^memory_limit$"):
+            tool_runner.run_json([sys.executable, "-I", "-B", "-c", "import time; time.sleep(8)"],
+                                 folder, timeout=3, max_rss=1024**2)
 
     def test_reject_bogus_records_or_unexpected_output_locations(self):
         with TemporaryDirectory() as tmp:

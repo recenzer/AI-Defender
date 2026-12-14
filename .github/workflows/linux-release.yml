@@ -36,8 +36,7 @@ jobs:
           python="$RUNNER_TEMP/ad-venv/bin/python"
           version=$("$python" -B -m aidefender --version)
           test "$RELEASE_TAG" = "v$version"
-          "$python" -B scripts/build_linux.py --output "$RUNNER_TEMP/ad-linux-release"
-          "$python" -B scripts/verify_linux.py "$RUNNER_TEMP/ad-linux-release/AI-Defender-$version-linux-x86_64.tar.gz"
+          "$python" -B scripts/build.py --use-current-env --output "$RUNNER_TEMP/ad-linux-release"
 
       - name: Attach the verified files to the release
         env:

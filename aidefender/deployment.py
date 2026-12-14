@@ -14,6 +14,7 @@ import zipfile
 from .fileio import is_link, open_regular, read_regular
 from .image_archive import _BoundedTar, MAX_MEMBERS
 from .model import Finding
+from .scan_control import checkpoint
 from .secrets import secret_matches
 from .tool_files import ToolError
 from .tool_rules import ToolRun
@@ -115,6 +116,7 @@ class DeploymentAudit:
 
         visited = 0
         for current, dirs, files in os.walk(build, followlinks=False, onerror=skipped):
+            checkpoint()
             current = Path(current)
             visited += len(dirs) + len(files)
             if visited > 2 * _MAX_FILES:
@@ -133,6 +135,7 @@ class DeploymentAudit:
                     self.omitted = True
             dirs.sort()
             for name in sorted(files):
+                checkpoint()
                 if self.files >= _MAX_FILES or self.read_budget <= 0:
                     self.omitted = True
                     return
@@ -206,6 +209,7 @@ class DeploymentAudit:
                 if path.name.lower().endswith((".zip", ".whl", ".war", ".ear")):
                     with zipfile.ZipFile(stream) as archive:
                         for member in archive.infolist():
+                            checkpoint()
                             if member.is_dir():
                                 continue
                             if stat.S_ISLNK(member.external_attr >> 16):
@@ -224,6 +228,7 @@ class DeploymentAudit:
         count = 0
         size = 0
         for member in archive:
+            checkpoint()
             count += 1
             size += member.size
             if count > MAX_MEMBERS or size > 768 * 1024**2:

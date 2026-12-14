@@ -1,0 +1,208 @@
+"""Verify update discovery and both portable archive layouts without network access."""
+from hashlib import sha256
+from io import BytesIO
+from itertools import count
+import json
+import os
+from pathlib import Path
+import tarfile
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from aidefender import updates
+
+
+def metadata(version="1.10.0", **fields):
+    release = updates.Release(version, f"AI-Defender-{version}-windows-x64.zip")
+    asset = dict(name=release.filename, digest="sha256:" + "a" * 64, size=1, state="uploaded",
+                 browser_download_url=release.download_url)
+    return dict(tag_name=f"v{version}", draft=False, prerelease=False, assets=[asset]) | fields
+
+
+class PortableUpdates(unittest.TestCase):
+    def lookup(self, document, installed="1.9.9"):
+        with patch.object(updates, "_open", return_value=BytesIO(json.dumps(document).encode())), \
+                patch.object(updates, "_package_format", return_value=("windows-x64.zip", ".exe")):
+            return updates.latest_release(installed)
+
+    def test_selects_newer_stable_version_and_exact_platform_archive(self):
+        release = self.lookup(metadata())
+        self.assertEqual(release.version, "1.10.0")
+        self.assertEqual(release.filename, "AI-Defender-1.10.0-windows-x64.zip")
+        self.assertIsNone(self.lookup(metadata("1.9.8")))
+        self.assertIsNone(self.lookup(metadata("1.9.9")))
+        with self.assertRaises(updates.UpdateError):
+            self.lookup(metadata(prerelease=True))
+
+    def test_missing_digest_or_unexpected_url_keeps_only_the_release_page(self):
+        doc = metadata()
+        for key, value in (("digest", None), ("browser_download_url", "https://example.org/package")):
+            with self.subTest(key=key):
+                altered = dict(doc["assets"][0], **{key: value})
+                release = self.lookup(dict(doc, assets=[altered]))
+                self.assertEqual(release.filename, "")
+                self.assertEqual(release.page, "https://github.com/recenzer/AI-Defender/releases/tag/v1.10.0")
+
+    def test_rejects_unexpected_redirect_destinations(self):
+        handler = updates._Redirects(updates._GITHUB_DOWNLOAD_HOSTS)
+        for url in ("http://github.com/asset", "https://github.com@other.example/asset",
+                    "https://other.example/asset"):
+            with self.subTest(url=url), self.assertRaisesRegex(updates.UpdateError, "redirect"):
+                handler.redirect_request(None, None, 302, "", {}, url)
+
+    def build_archive(self, stage, windows, extra=None):
+        suffix = ".exe" if windows else ""
+        files = [f"AI-Defender/AI-Defender{suffix}", f"AI-Defender/aidefender-cli{suffix}",
+                 "AI-Defender/_internal/aidefender/runtime/snapshot_cli.mjs"]
+        format_name = "windows-x64.zip" if windows else "linux-x86_64.tar.gz"
+        archive = stage / f"AI-Defender-90.0.0-{format_name}"
+        if windows:
+            with zipfile.ZipFile(archive, "w") as bundle:
+                for file in files + ([extra] if extra else []):
+                    bundle.writestr(file, b"test")
+        else:
+            with tarfile.open(archive, "w:gz") as bundle:
+                for directory in ("AI-Defender", "AI-Defender/_internal"):
+                    member = tarfile.TarInfo(directory)
+                    member.type = tarfile.DIRTYPE
+                    member.mode = 0o755
+                    bundle.addfile(member)
+                for file in files:
+                    member = tarfile.TarInfo(file)
+                    member.mode = 0o755
+                    member.size = 4
+                    bundle.addfile(member, BytesIO(b"test"))
+                member = tarfile.TarInfo("AI-Defender/_internal/alias")
+                member.type = tarfile.SYMTYPE
+                member.linkname = extra or "aidefender/runtime/snapshot_cli.mjs"
+                bundle.addfile(member)
+        payload = archive.read_bytes()
+        release = updates.Release("90.0.0", archive.name, "sha256:" + sha256(payload).hexdigest(), len(payload))
+        return suffix, format_name, release, payload
+
+    def test_install_preserves_old_build_and_resolves_shared_tools(self):
+        for windows in (True, False):
+            if not windows and os.name == "nt":
+                # Real Linux tar permissions and links are covered on Linux, without Windows link privileges.
+                continue
+            with self.subTest(windows=windows), TemporaryDirectory() as temporary:
+                stage = Path(temporary)
+                suffix, format_name, release, payload = self.build_archive(stage, windows)
+                current = stage / ("AI-Defender" + suffix)
+                current.write_bytes(b"old executable")
+                with patch.object(updates, "_package_format", return_value=(format_name, suffix)), \
+                        patch.object(updates, "_open", side_effect=lambda *args: BytesIO(payload)):
+                    launcher = updates.install_release(release, current)
+                    self.assertEqual(launcher.read_bytes(), b"test")
+                    self.assertEqual(current.read_bytes(), b"old executable")
+                    self.assertEqual(updates.installation_root(launcher), stage)
+                    self.assertEqual([entry.name for entry in (stage / "updates").iterdir()], ["90.0.0"])
+                    if not windows:
+                        self.assertTrue(os.access(launcher, os.X_OK))
+                        self.assertEqual((launcher.parent / "_internal/alias").read_bytes(), b"test")
+                    with self.assertRaisesRegex(updates.UpdateError, "exists"):
+                        updates.install_release(release, current)
+
+    def test_progress_and_cancellation_during_download_or_extraction_leave_no_update(self):
+        class SmallChunks(BytesIO):
+            def read1(self, size=-1):
+                return self.read(32)
+
+        with TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            suffix, format_name, release, payload = self.build_archive(stage, True)
+            current = stage / ("AI-Defender" + suffix)
+            current.write_bytes(b"old executable")
+            for stop_phase in ("download", "extract", None):
+                with self.subTest(stop_phase=stop_phase):
+                    events = []
+                    stopped = False
+
+                    def progress(phase, received, total):
+                        nonlocal stopped
+                        events.append((phase, received, total))
+                        if phase == stop_phase and (phase != "download" or received > 0):
+                            stopped = True
+
+                    with patch.object(updates, "_package_format", return_value=(format_name, suffix)), \
+                            patch.object(updates, "_open", side_effect=lambda *args: SmallChunks(payload)), \
+                            patch.object(updates, "monotonic", side_effect=count(step=0.2)):
+                        if stop_phase:
+                            with self.assertRaisesRegex(updates.UpdateError, "cancelled"):
+                                updates.install_release(release, current, progress=progress, cancelled=lambda: stopped,
+                                                        replace=stop_phase == "extract")
+                            self.assertEqual(list((stage / "updates").iterdir()), [])
+                        else:
+                            launcher = updates.install_release(release, current, progress=progress)
+                            self.assertTrue(launcher.is_file())
+                    self.assertEqual(current.read_bytes(), b"old executable")
+                    self.assertEqual(events[0], ("download", 0, release.size))
+                    self.assertTrue(any(0 < received < total for phase, received, total in events if phase == "download"))
+                    if stop_phase != "download":
+                        self.assertIn(("download", release.size, release.size), events)
+                        self.assertEqual(events[-2:], [("verify", release.size, release.size), ("extract", 0, 0)])
+
+    def test_bad_digest_short_download_and_archive_paths_do_not_install(self):
+        with TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            suffix, format_name, release, payload = self.build_archive(stage, True, "AI-Defender/../escape")
+            current = stage / "AI-Defender.exe"
+            current.write_bytes(b"old executable")
+            with patch.object(updates, "_package_format", return_value=(format_name, suffix)):
+                for body, reason in ((b"x" * len(payload), "integrity"), (payload[:-1], "integrity"),
+                                     (payload, "archive")):
+                    with self.subTest(reason=reason), \
+                            patch.object(updates, "_open", return_value=BytesIO(body)), \
+                            self.assertRaisesRegex(updates.UpdateError, reason):
+                        updates.install_release(release, current)
+            self.assertEqual(list((stage / "updates").iterdir()), [])
+            self.assertFalse((stage / "escape").exists())
+
+    @unittest.skipIf(os.name == "nt", "Linux tar links")
+    def test_linux_rejects_links_outside_bundle(self):
+        with TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            suffix, format_name, release, payload = self.build_archive(stage, False, "../../../escape")
+            current = stage / "AI-Defender"
+            current.write_bytes(b"old executable")
+            with patch.object(updates, "_package_format", return_value=(format_name, suffix)), \
+                    patch.object(updates, "_open", return_value=BytesIO(payload)), \
+                    self.assertRaises(tarfile.FilterError):
+                updates.install_release(release, current)
+            self.assertEqual(list((stage / "updates").iterdir()), [])
+
+
+    def test_replacement_retains_tools_and_rolls_back_if_restart_fails(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            suffix, format_name, release, payload = self.build_archive(root, True)
+            current = root / ("AI-Defender" + suffix)
+            current.write_bytes(b"old executable")
+            cli = root / "aidefender-cli.exe"
+            cli.write_bytes(b"old cli")
+            (root / "_internal").mkdir()
+            (root / "_internal" / "old").touch()
+            (root / "tools").mkdir()
+            (root / "tools" / "keep").touch()
+            with patch.object(updates, "_package_format", return_value=(format_name, suffix)), \
+                    patch.object(updates, "_open", side_effect=lambda *args: BytesIO(payload)):
+                staged = updates.install_release(release, current, replace=True)
+                with patch.object(updates, "launch_update", side_effect=OSError), self.assertRaises(OSError):
+                    updates.replace_build(staged, current, "", updates.launcher_digest(current))
+                self.assertEqual(current.read_bytes(), b"old executable")
+                self.assertEqual(cli.read_bytes(), b"old cli")
+                self.assertTrue((root / "_internal" / "old").is_file())
+                with patch.object(updates, "launch_update") as launch:
+                    with self.assertRaisesRegex(updates.UpdateError, "changed"):
+                        updates.replace_build(staged, current, "Notes", "0" * 64)
+                    updates.replace_build(staged, current, "Notes", updates.launcher_digest(current))
+                self.assertEqual(current.read_bytes(), b"test")
+                self.assertEqual(cli.read_bytes(), b"test")
+                self.assertTrue((root / "tools" / "keep").is_file())
+                launch.assert_called_once_with(current, "--update-complete", str(os.getpid()),
+                                               str(staged.parent.parent), "Notes")
+                with patch.object(updates, "_wait_for_exit", return_value=None):
+                    updates.clean_replacement(current, staged.parent.parent, 1)
+                self.assertFalse(staged.parent.parent.exists())

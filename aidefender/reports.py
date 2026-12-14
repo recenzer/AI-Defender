@@ -9,7 +9,7 @@ from .model import DependencyFinding, SEVERITY
 from .scan import Scan
 from .secrets import redact_credentials
 from .server_check import ServerReport, ServerTarget
-from .tool_reports import tool_summary
+from .tool_reports import TOOL_NAMES, tool_summary
 from .tool_rules import russian_help
 
 
@@ -37,13 +37,38 @@ def _title(incomplete, findings):
     return "Есть замечания" if findings else "Замечаний по текущим правилам нет"
 
 
+def _sources(item):
+    return " · ".join("Встроенная проверка" if source == "builtin" else
+                      {"osv": "OSV-Scanner", "trivy": "Trivy", "zizmor": "zizmor"}.get(source, TOOL_NAMES.get(source, source))
+                      for source in item.sources)
+
+
+def _evidence(item):
+    if isinstance(item, DependencyFinding):
+        return "Совпадение версии пакета с бюллетенем. Проверь применимость к своему приложению."
+    if item.rule.endswith("_REVIEW"):
+        return "Нужна ручная проверка контекста."
+    if item.rule.startswith("HTTP-"):
+        return "Наблюдение по полученному HTTPS-ответу."
+    if item.rule.startswith(("SSH-SNAPSHOT-", "CONTAINER-", "WORKLOAD-")):
+        return "Наблюдение по полученным настройкам."
+    if item.rule.startswith("CFG-"):
+        return "Наблюдение по файлу конфигурации."
+    return ""
+
+
 def _finding_text(item, where, guidance):
     message, fix = russian_help(item.rule) or guidance.get(item.rule, (item.message, item.remediation))
     if item.rule in {"CFG-COMPOSE-SENSITIVE-PORT-PUBLISHED", "CONTAINER-SENSITIVE-PORT-PUBLISHED"}:
         match = re.search(r"commonly used by (.+?) (?:on a non-loopback|beyond loopback)", item.message)
         if match:
             message = f"Опубликован порт, который обычно использует {match[1]}. Проверь, кому он доступен."
-    return (f"{_LEVEL[item.severity]}  ·  {where}\n{message}\n"
+    evidence = _evidence(item)
+    qualification = f"Основание · {evidence}\n" if evidence else ""
+    sources = _sources(item)
+    if sources:
+        qualification += f"Источники · {sources}\n"
+    return (f"{_LEVEL[item.severity]}  ·  {where}\n{message}\n{qualification}"
             f"Как исправить   {fix}\n{item.rule}")
 
 
@@ -94,6 +119,7 @@ def _dependency_group(items):
         label += "\n" + context
     rows = tuple(f"{item.rule.removeprefix('OSV-').removeprefix('TRIVY-')} · {_LEVEL[item.severity]}\n"
                  + ", ".join(_show_path(path) for path in (item.locations or (item.path,)))
+                 + ("\nИсточники · " + _sources(item) if item.sources else "")
                  + ("\nВерсии с исправлением · " + ", ".join(item.fixed_versions) if item.fixed_versions else "")
                  for item in items)
     full = tuple(_finding_text(item, ", ".join(_show_path(path) for path in (item.locations or (item.path,))), _DETAILS)

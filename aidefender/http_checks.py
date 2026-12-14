@@ -177,6 +177,12 @@ def _script_findings(allowed: dict[str, int]) -> list[Finding]:
     return findings
 
 
+# Restrict recognized host sources to HTTP(S) or schemeless names.
+_FRAME_HOST = re.compile(r"(?:https?://)?(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?(?::(?:[0-9]+|\*))?(?:/[^\s,;]*)?",
+                         re.IGNORECASE | re.ASCII)
+_FRAME_BROAD = re.compile(r"(?:https?://)?\*(?::(?:[0-9]+|\*))?(?:/[^\s,;]*)?", re.IGNORECASE)
+
+
 def _html(headers: _Headers, block_embedding: bool) -> list[Finding]:
     findings = []
     known_policy = explicit_frames = restrictive_frames = False
@@ -194,9 +200,10 @@ def _html(headers: _Headers, block_embedding: bool) -> list[Finding]:
                 known_policy |= name in _CSP_DIRECTIVES
                 if name == "frame-ancestors" and parts[1:]:
                     explicit_frames = True
-                    sources = set(parts[1:])
-                    if not sources.intersection({"*", "http:", "https:"}):
-                        restrictive_frames |= any(item in {"'none'", "'self'"} or "." in item for item in sources)
+                    sources = directives[name]
+                    if not any(item in {"http:", "https:"} or _FRAME_BROAD.fullmatch(item) for item in sources):
+                        restrictive_frames |= any(item in {"'none'", "'self'"} or _FRAME_HOST.fullmatch(item)
+                                                  for item in sources)
             # Every enforcing policy must permit a behavior. Keep the line of
             # the first explicit grant and intersect inline contexts separately.
             for kind, permitted in _script_permissions(directives).items():
