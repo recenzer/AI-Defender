@@ -1,0 +1,59 @@
+name: macOS desktop bundle
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-desktop.yml'
+      - 'aidefender/**'
+      - 'runtime/**'
+      - 'scripts/*macos*'
+      - 'scripts/build.py'
+      - 'scripts/frozen_main.py'
+      - 'pyproject.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Finder launch (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.12'
+
+      - name: Build, open and capture the macOS app
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
+          python -B -c 'import tkinter; print("Tk", tkinter.TkVersion)'
+          launchctl setenv AIDEFENDER_NO_UPDATE_CHECK 1
+          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK' EXIT
+          python -B scripts/build.py --screenshot --output "$RUNNER_TEMP/ad-macos-release"
+
+      - name: Store the verified ZIP and screenshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-desktop-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ad-macos-release
+          if-no-files-found: error
+          compression-level: 0
