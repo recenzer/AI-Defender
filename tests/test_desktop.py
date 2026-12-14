@@ -189,6 +189,32 @@ class NativeDesktop(unittest.TestCase):
             manager.action.invoke()
             launch.assert_called_once_with(launcher)
 
+    def test_update_manager_launches_verified_setup_without_opening_a_browser(self):
+        updates = self.desktop.updates
+        release = updates.Release("90.0.0", "AI-Defender-90.0.0-windows-x64-Setup.exe", size=1024)
+        launcher = Path("staged") / release.filename
+        manager = self.window.updater
+        manager.release = release
+        with patch.object(updates, "install_release", return_value=launcher) as install, \
+                patch.object(updates, "launch_update") as launch, \
+                patch("aidefender.update_dialog.webbrowser.open") as browser, \
+                patch.object(self.root, "destroy") as close:
+            with patch.object(self.desktop.sys, "frozen", True, create=True):
+                manager.open()
+                self.root.update()
+            self.assertEqual(manager.action.cget("text"), "Установить")
+            self.assertFalse(manager.options.winfo_ismapped())
+            self.window.running = True
+            manager.action.invoke()
+            install.assert_not_called()
+            self.window.running = False
+            manager.action.invoke()
+            self.pump(lambda: close.called)
+            install.assert_called_once_with(release, Path(sys.executable), replace=False,
+                                            progress=ANY, cancelled=ANY)
+            launch.assert_called_once_with(launcher)
+            browser.assert_not_called()
+
     def test_update_progress_and_cancel_return_manager_to_a_retryable_state(self):
         updates = self.desktop.updates
         release = updates.Release("90.0.0", "archive.zip", size=4 * 1024**2)

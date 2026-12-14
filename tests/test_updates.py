@@ -36,6 +36,44 @@ class PortableUpdates(unittest.TestCase):
         with self.assertRaises(updates.UpdateError):
             self.lookup(metadata(prerelease=True))
 
+    def test_prefers_verified_windows_setup_over_the_portable_archive(self):
+        doc = metadata()
+        archive, = doc["assets"]
+        setup = updates.Release("1.10.0", "AI-Defender-1.10.0-windows-x64-Setup.exe")
+        asset = dict(archive, name=setup.filename, browser_download_url=setup.download_url)
+        doc["assets"] = [archive, asset]
+        self.assertTrue(self.lookup(doc).windows_setup)
+        doc["assets"] = [archive, dict(asset, digest=None)]
+        self.assertEqual(self.lookup(doc).filename, archive["name"])
+
+    def test_windows_setup_stages_only_the_verified_file(self):
+        payload = b"installed by a separate installer"
+        release = updates.Release("90.0.0", "AI-Defender-90.0.0-windows-x64-Setup.exe",
+                                  "sha256:" + sha256(payload).hexdigest(), len(payload))
+        with TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            current = stage / "Program Files" / "AI-Defender.exe"
+            download = stage / "download"
+
+            def create_stage(**_):
+                download.mkdir()
+                return str(download)
+
+            with patch.object(updates, "_package_format", return_value=("windows-x64.zip", ".exe")), \
+                    patch.object(updates, "mkdtemp", side_effect=create_stage):
+                for body, reason in ((b"x" * len(payload), "integrity"), (payload[:-1], "integrity"),
+                                     (payload, None)):
+                    with self.subTest(reason=reason), patch.object(updates, "_open", return_value=BytesIO(body)):
+                        if reason:
+                            with self.assertRaisesRegex(updates.UpdateError, reason):
+                                updates.install_release(release, current)
+                            self.assertFalse(download.exists())
+                        else:
+                            launcher = updates.install_release(release, current)
+                            self.assertEqual(launcher, download / release.filename)
+                            self.assertEqual(launcher.read_bytes(), payload)
+                    self.assertFalse(current.parent.exists())
+
     def test_missing_digest_or_unexpected_url_keeps_only_the_release_page(self):
         doc = metadata()
         for key, value in (("digest", None), ("browser_download_url", "https://example.org/package")):

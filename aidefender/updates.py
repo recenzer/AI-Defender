@@ -1,4 +1,4 @@
-"""Discover stable desktop releases and stage verified portable updates."""
+"""Discover stable desktop releases and stage verified updates."""
 from dataclasses import dataclass
 import ctypes
 import hashlib
@@ -32,6 +32,7 @@ _TIMEOUT = 10
 _GITHUB_DOWNLOAD_HOSTS = {
     "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
 }
+_WINDOWS_SETUP = "windows-x64-Setup.exe"
 _FORMATS = {"win32": ("windows-x64.zip", ".exe"), "linux": ("linux-x86_64.tar.gz", "")}
 
 
@@ -46,6 +47,10 @@ class Release:
     digest: str = ""
     size: int = 0
     notes: str = ""
+
+    @property
+    def windows_setup(self) -> bool:
+        return self.filename == f"AI-Defender-{self.version}-{_WINDOWS_SETUP}"
 
     @property
     def page(self) -> str:
@@ -102,12 +107,15 @@ def latest_release(installed=__version__) -> Release | None:
     notes = data.get("body")
     notes = notes.replace("\x00", "")[:6000] if isinstance(notes, str) else ""
     suffix, _ = _package_format()
-    filename = f"AI-Defender-{version}-{suffix}"
     assets = data.get("assets", [])
     if not isinstance(assets, list):
         raise UpdateError("metadata")
-    matching = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == filename]
-    if suffix and len(matching) == 1:
+    suffixes = (_WINDOWS_SETUP, suffix) if suffix == "windows-x64.zip" else (suffix,)
+    for candidate in filter(None, suffixes):
+        filename = f"AI-Defender-{version}-{candidate}"
+        matching = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == filename]
+        if len(matching) != 1:
+            continue
         asset, = matching
         size, digest = asset.get("size"), asset.get("digest")
         release = Release(version, filename, digest or "", size or 0, notes)
@@ -220,10 +228,23 @@ def install_release(release: Release, executable: Path, *, installed=__version__
 
     check_cancelled()
     suffix, extension = _package_format()
+    if release.windows_setup and suffix == "windows-x64.zip":
+        suffix = _WINDOWS_SETUP
     if (_version_key(release.version) <= _version_key(installed) or not suffix
             or release.filename != f"AI-Defender-{release.version}-{suffix}"
             or not re.fullmatch(_DIGEST, release.digest) or not 0 < release.size <= _MAX_ARCHIVE):
         raise UpdateError("asset")
+    if release.windows_setup:
+        # Keep the verified file available after the app exits for the installer.
+        stage = Path(mkdtemp(prefix="aidefender-setup-"))
+        path = stage / release.filename
+        try:
+            _download(release, path, report, check_cancelled)
+            check_cancelled()
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        return path
     root = installation_root(executable)
     updates = root / "updates"
     if not executable.is_absolute() or any(is_link(path.lstat()) for path in (executable, *executable.parents)):
