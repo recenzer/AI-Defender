@@ -3,6 +3,7 @@
 import ctypes
 import os
 from pathlib import Path
+import ssl
 import sys
 
 
@@ -13,10 +14,12 @@ def main():
         dlls = os.add_dll_directory(sys._MEIPASS)
         if not ctypes.windll.kernel32.SetDllDirectoryW(None):
             raise ctypes.WinError()
-    if getattr(sys, "frozen", False) and sys.platform == "darwin":
-        import certifi
+    if getattr(sys, "frozen", False) and sys.platform in {"darwin", "linux"}:
+        trust = ssl.get_default_verify_paths()
+        if sys.platform == "darwin" or not (trust.cafile or trust.capath):
+            import certifi
 
-        os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+            os.environ.setdefault("SSL_CERT_FILE", certifi.where())
     if Path(sys.executable).stem.casefold() == "aidefender-cli":
         from aidefender.cli import main as run
     else:

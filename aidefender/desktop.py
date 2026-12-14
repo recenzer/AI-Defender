@@ -10,7 +10,7 @@ from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
-from . import __version__, macos_setup, updates
+from . import __version__, analyzer_setup, updates
 from .app_icon import shield_png
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
@@ -42,8 +42,8 @@ _EXTENDED_HELP = (
     "В проекте Ruff проверит Python, Hadolint проверит Dockerfile.\n\n"
     "На сервере добавятся лимиты SSH, состояние контейнеров, журналы и память. "
     "Дополнительных запросов к сайту нет."
-    + (" На Mac приложение предложит скачать анализаторы перед первым сканом."
-       if sys.platform == "darwin" else "")
+    + (" Приложение предложит скачать анализаторы перед первым расширенным сканом."
+       if analyzer_setup.supported() else "")
 )
 _INTRO = {
     "site": (
@@ -626,7 +626,7 @@ class _Window:
             return
         self.using_extra = self.extended.get()
         self._hide_tips()
-        install = prepare_tools and self.using_extra and macos_setup.should_offer() and messagebox.askyesno(
+        install = prepare_tools and self.using_extra and analyzer_setup.should_offer() and messagebox.askyesno(
             "Расширенные проверки",
             "Скачать анализаторы и базы уязвимостей? Понадобится интернет и несколько гигабайт места. "
             "Проверка начнётся после загрузки и будет выполняться офлайн для файлов проекта. "
@@ -663,7 +663,7 @@ class _Window:
     def _prepare_then_check(self, title, worker, target):
         try:
             with scan_cancellation(self.project_cancel):
-                macos_setup.install(lambda name: self.results.put(("prepare", name)))
+                analyzer_setup.install(lambda name: self.results.put(("prepare", name)))
                 checkpoint()
         except ScanCancelled:
             self.results.put(("done", ("Проверка отменена", "Загрузка остановлена. Можно повторить проверку.", "")))
@@ -690,10 +690,10 @@ class _Window:
 
         try:
             options = {"extended": True, "tool_progress": tool_progress} if self.using_extra else {}
-            mac_extended = self.using_extra and sys.platform == "darwin" and getattr(sys, "frozen", False)
-            if osv_prepared() or mac_extended:
+            managed_extended = self.using_extra and analyzer_setup.supported()
+            if osv_prepared() or managed_extended:
                 options.update(osv=True, tool_progress=tool_progress)
-            if local_analyzers_prepared() or mac_extended:
+            if local_analyzers_prepared() or managed_extended:
                 options.update(local_analyzers=True, tool_progress=tool_progress)
             with scan_cancellation(self.project_cancel):
                 scan = scan_project(path, progress=progress, **options)
@@ -719,7 +719,7 @@ class _Window:
             self.results.put(("section", (name, check)))
 
         try:
-            if sys.platform == "darwin" and target.extended and osv_prepared():
+            if target.extended and osv_prepared():
                 target = replace(target, check_cve=True)
             result = _report_server(check_server(target, progress=progress), target, fold_dependencies=True)
         except Exception:

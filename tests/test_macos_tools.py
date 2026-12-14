@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from aidefender import macos_setup, tool_files
+from aidefender import analyzer_setup, tool_files
+from aidefender.analyzer_assets import analyzer_path, assets_for
 from aidefender.macos_tools import ASSETS, MAC_NAMES
 from scripts.prepare_macos_tools import prepare
 
@@ -91,13 +92,56 @@ class MacToolsTests(unittest.TestCase):
                 with self.assertRaisesRegex(tool_files.ToolError, "untrusted"):
                     tool_files.verified_tool("ruff")
 
+    def test_windows_and_linux_managed_cache_preserves_bundled_website_tools(self):
+        for system, arch, variable, install_name in (
+            ("win32", "AMD64", "LOCALAPPDATA", "Program Files"),
+            ("linux", "x86_64", "XDG_DATA_HOME", "AppImage"),
+        ):
+            with self.subTest(system=system), TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                data = root / "data"
+                bundled = root / install_name / "tools"
+                (bundled / "site").mkdir(parents=True)
+                executable = bundled.parent / ("AI-Defender.exe" if system == "win32" else "AI-Defender")
+                with (
+                    patch.object(tool_files.sys, "platform", system),
+                    patch.object(tool_files.sys, "frozen", True, create=True),
+                    patch.object(tool_files.sys, "executable", str(executable)),
+                    patch.object(tool_files.platform, "machine", return_value=arch),
+                    patch.dict(os.environ, {variable: str(data)}, clear=True),
+                ):
+                    self.assertTrue(analyzer_setup.should_offer())
+                    self.assertEqual(tool_files.tools_dir(), bundled)
+                    managed = tool_files.managed_tools_dir()
+                    self.assertTrue(managed.is_relative_to(data))
+                    for key in assets_for(system, arch):
+                        target = analyzer_path(managed, key, system)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.touch()
+                    cache = managed / "osv" / "cache" / "osv-scalibr"
+                    for ecosystem in analyzer_setup.ECOSYSTEMS:
+                        folder = cache / ecosystem
+                        folder.mkdir(parents=True)
+                        (folder / "all.zip").touch()
+                        (folder / "all.json").touch()
+                    db = managed / "trivy" / "cache" / "db"
+                    db.mkdir(parents=True)
+                    (db / "trivy.db").touch()
+                    (db / "metadata.json").touch()
+
+                    self.assertFalse(analyzer_setup.should_offer())
+                    self.assertEqual(tool_files.tools_dir(), managed)
+                    with patch.object(tool_files, "_verified_path", side_effect=lambda path, *_: path):
+                        self.assertEqual(tool_files.verified_tool("node").parent, bundled / "site")
+                        self.assertEqual(tool_files.verified_tool("ruff").parent, managed)
+
     def test_managed_setup_only_publishes_all_tools_and_databases_together(self):
-        def tools(_arch, keys, output, *, progress):
+        def tools(system, keys, output, *, progress):
             for key in keys:
                 progress(key)
                 folder = output if key in {"ruff", "hadolint"} else output / key
                 folder.mkdir(parents=True, exist_ok=True)
-                (folder / MAC_NAMES[key]).touch()
+                (folder / (MAC_NAMES[key] + (".exe" if system == "win32" else ""))).touch()
 
         def db(_source, output, ecosystem):
             folder = output / "cache" / "osv-scalibr" / ecosystem
@@ -114,19 +158,19 @@ class MacToolsTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             target = Path(temporary).resolve() / "data" / "managed-tools"
             stages = []
-            with patch.object(macos_setup, "macos_managed_tools_dir", return_value=target), \
-                    patch.object(macos_setup, "prepare", side_effect=tools) as download, \
-                    patch.object(macos_setup, "database", side_effect=db), \
-                    patch.object(macos_setup, "_trivy_database", side_effect=OSError("download")) as trivy_step:
+            with patch.object(analyzer_setup, "managed_tools_dir", return_value=target), \
+                    patch.object(analyzer_setup, "prepare_tools", side_effect=tools) as download, \
+                    patch.object(analyzer_setup, "database", side_effect=db), \
+                    patch.object(analyzer_setup, "_trivy_database", side_effect=OSError("download")) as trivy_step:
                 with self.assertRaises(OSError):
-                    macos_setup.install(stages.append)
+                    analyzer_setup.install(stages.append)
                 self.assertFalse(target.exists())
                 self.assertEqual(list(target.parent.iterdir()), [])
                 trivy_step.side_effect = trivy
-                macos_setup.install(stages.append)
-                self.assertTrue(macos_setup._complete(target))
+                analyzer_setup.install(stages.append)
+                self.assertTrue(analyzer_setup._complete(target))
                 self.assertIn("OSV · Packagist", stages)
                 self.assertIn("Trivy · база образов", stages)
                 download.reset_mock()
-                macos_setup.install(stages.append)
+                analyzer_setup.install(stages.append)
                 download.assert_not_called()
