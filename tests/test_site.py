@@ -61,6 +61,18 @@ class WebsiteCapture(unittest.TestCase):
         self.assertEqual(fields, [["permissions-policy", "camera=(), geolocation=()"],
                                   ["content-security-policy-report-only", "present"]])
 
+    def test_linux_appimage_uses_bundled_node_and_captures_tls(self):
+        page = html(FIXED_POLICY)
+        response = {"capture": page, "transport": {"protocol": "TLSv1.3", "expires": int(time()) + 5000000}}
+        with patch.object(server_check.sys, "platform", "linux"), \
+                patch.dict(tool_files.os.environ, {"APPIMAGE": "/tmp/fixture.AppImage"}), \
+                patch.object(server_check, "verified_tool", return_value=Path("/fixture/node")) as bundled, \
+                patch.object(server_check, "_run", return_value=(0, json.dumps(response).encode(), b"")) as run:
+            check = server_check.check_site("example.test")
+        bundled.assert_called_once_with("node")
+        self.assertEqual(run.call_args.args[0][2], "read-site")
+        self.assertIn("connection", {tool.name for tool in check.tools})
+
     def test_linux_uses_system_node_with_the_basic_capture(self):
         response = json.dumps(html(FIXED_POLICY)).encode()
         with patch.object(server_check.sys, "platform", "linux"), \

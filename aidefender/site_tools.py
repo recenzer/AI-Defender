@@ -198,5 +198,5 @@ def analyze_response(snapshot, transport, node, *, now=None):
             runs.append(run)
     # A standard build can inspect the response without the optional site analyzer pack.
     runs = [replace(run, status="skipped", reason="site_tool_optional")
-            if run.name in {"csp", "mdn", "nuclei"} and run.reason == "missing" else run for run in runs]
+            if run.name in {"csp", "mdn", "nuclei"} and run.reason in {"missing", "platform"} else run for run in runs]
     return list(dict.fromkeys(findings)), tuple(runs)

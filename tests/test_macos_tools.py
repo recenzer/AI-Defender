@@ -20,8 +20,10 @@ class MacToolsTests(unittest.TestCase):
                 for key, name in MAC_NAMES.items():
                     tool = tool_files.platform_tool(key)
                     self.assertEqual((tool.filename, tool.sha256), (name, ASSETS[arch, key].binary_sha256 or ''))
+                node = tool_files.platform_tool("node")
+                self.assertEqual((node.size, node.sha256), tool_files.NATIVE_SITE_NODE["darwin", arch])
                 with self.assertRaisesRegex(tool_files.ToolError, "platform"):
-                    tool_files.platform_tool("node")
+                    tool_files.platform_tool("headerfacts")
         with patch.object(tool_files.sys, "platform", "win32"):
             self.assertEqual(tool_files.platform_tool("osv"), tool_files.OSV_FILE)
 

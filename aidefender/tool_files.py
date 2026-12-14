@@ -47,6 +47,13 @@ SITE_FILES = {
 }
 
 
+NATIVE_SITE_NODE = {
+    ("darwin", "arm64"): (121_306_800, "27db838bb204ef7c21df2931f5656e4c8fb32e6e947f363a402b49714d32b5b1"),
+    ("darwin", "x86_64"): (123_666_640, "1052eb9c7d6c60a79b968e09f75af55a73462b0f6dff0964336d63b5e13eb63c"),
+    ("linux", "x86_64"): (125_989_464, "bc17c508ffeed0ec622934f9b7fa72f8e78da65350e63c3eceb56fa688aa5e12"),
+}
+
+
 OSV_FILE = ToolFile("OSV-Scanner", "2.7.1", "osv-scanner.exe", 59_462_656,
                     "7121dcf420aefbbf89a7f0050c4d3094e079ff93afd334dfc96f16b02ec85800")
 LOCAL_FILES = {
@@ -87,6 +94,10 @@ def tools_dir() -> Path:
 
 def platform_tool(key: str) -> ToolFile:
     tool = {**TOOLS, **SITE_FILES, **LOCAL_FILES, "osv": OSV_FILE}[key]
+    if key == "node":
+        native = NATIVE_SITE_NODE.get((sys.platform, platform.machine().lower()))
+        if native is not None:
+            return replace(tool, filename="node", size=native[0], sha256=native[1])
     if sys.platform == "darwin":
         from .macos_tools import ASSETS, MAC_NAMES
 
@@ -105,6 +116,13 @@ def platform_tool(key: str) -> ToolFile:
 
 def verified_tool(key: str) -> Path:
     tool = platform_tool(key)
+    if key == "node" and sys.platform == "darwin" and getattr(sys, "frozen", False):
+        executable = Path(sys.executable)
+        contents = executable.parents[1]
+        if executable.parent.name == "MacOS" and contents.name == "Contents":
+            embedded = contents / "Resources" / "site" / tool.filename
+            if embedded.parent.is_dir():
+                return _verified_path(embedded, key, tool)
     base = tools_dir()
     if key == "osv" or key in LOCAL_FILES:
         base /= key
@@ -145,8 +163,8 @@ def _verified_path(path: Path, key: str, tool: ToolFile) -> Path:
             with archive_binary(archive, asset) as (source, size):
                 expected_digest = _digest(source)
         if (is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size != size
-                or (sys.platform == "darwin" and key in {"ruff", "hadolint", "osv", "zizmor", "trivy"}
-                    and not os.access(path, os.X_OK))):
+                or (sys.platform != "win32" and (key == "node" or sys.platform == "darwin"
+                    and key in {"ruff", "hadolint", "osv", "zizmor", "trivy"}) and not os.access(path, os.X_OK))):
             raise ToolError("untrusted")
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
