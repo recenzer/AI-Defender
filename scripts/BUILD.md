@@ -18,7 +18,7 @@ does not copy any package to the requested output.
 
 ## Build and verify the Linux archive
 
-Use Ubuntu 24.04 x86-64 or its WSL2 distribution. Install CPython 3.12 with `python3-venv` and `python3-tk`, plus Git and binutils. Keep the build and extracted application on a Linux filesystem so the executable bits and relative symlinks stay intact.
+Build distributable Linux archives on Debian 12 x86-64 with CPython 3.12 and Tcl/Tk 8.6. The release workflow uses the official `python:3.12-bookworm` container with Git, binutils, `libtcl8.6` and `libtk8.6`. Ubuntu 24.04 x86-64 or WSL2 can also build a local candidate with `python3-venv`, `python3-tk`, Git and binutils. Keep the build and extracted application on a Linux filesystem so the executable bits and relative symlinks stay intact.
 
 ```bash
 python3 -m venv .venv
@@ -29,9 +29,9 @@ version="$(.venv/bin/python -B -m aidefender --version)"
 .venv/bin/python -B scripts/verify_linux.py "$work/release/AI-Defender-$version-linux-x86_64.tar.gz"
 ```
 
-The archive contains both native launchers, the bundled Python and Tk runtime, the source revision, and a separate SHA-256 manifest. The verifier extracts it and checks exit codes, JSON, and rule coverage with Python absent from PATH. On WSL2 with WSLg, run `./AI-Defender` from the extracted directory and check a project on the Windows drive. The website check needs system Node.js 24+. SSH and Docker need Linux OpenSSH. The Windows-only external analyzer binaries and advisory databases are prepared separately.
+The archive contains both native launchers, the bundled Python and Tk runtime, the source revision, and a separate SHA-256 manifest. The verifier extracts it and checks exit codes, JSON, and rule coverage with Python absent from PATH. Add `--desktop` to verify that the desktop launcher opens its main window. Install `xdotool` and use an X11 display or run the verifier under `xvfb-run -a`. On WSL2 with WSLg, run `./AI-Defender` from the extracted directory and check a project on the Windows drive. The website check needs system Node.js 24+. SSH and Docker need Linux OpenSSH. The Windows-only external analyzer binaries and advisory databases are prepared separately.
 
-The [Linux release workflow](../.github/workflows/linux-release.yml) builds published stable tags in a runner temporary directory. It verifies the archive before attaching it and the checksum to the GitHub release. Use source tests for ordinary local work. Keep generated release files in a temporary directory for verification.
+The Linux release workflow builds the selected commit on pull requests, manual runs and stable releases. It tests the same archive on Debian 12, Debian 13, Ubuntu 24.04, Fedora 45 and Arch Linux before making the verified candidate available as a workflow artifact. Stable release runs also attach the two Linux files if they are absent. [Linux release workflow](../.github/workflows/linux-release.yml)
 
 ## Verify the Windows release
 

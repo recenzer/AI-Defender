@@ -5,19 +5,56 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 from shutil import which
+import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 import tomllib
 
 from build_release import git
 from verify_release import ROOT, replay, require, run
 
 
+def check_desktop(launcher, scratch, clean, version):
+    xdotool = which("xdotool")
+    require(xdotool and os.environ.get("DISPLAY"), "Provide xdotool and an X11 display for desktop verification.")
+    home = scratch / "desktop-home"
+    home.mkdir()
+    env = {key: value for key, value in clean.items() if not key.startswith("XDG_")}
+    env["HOME"] = str(home)
+    env["AIDEFENDER_NO_UPDATE_CHECK"] = "1"
+    if "XAUTHORITY" not in env:
+        env["XAUTHORITY"] = str(Path.home() / ".Xauthority")
+    title = "^AI-Defender " + re.escape(version) + "$"
+    with (scratch / "desktop.log").open("w+", encoding="utf-8", errors="replace") as log:
+        with subprocess.Popen([launcher], cwd=scratch, env=env, stdout=log, stderr=subprocess.STDOUT) as desktop:
+            try:
+                deadline = monotonic() + 15
+                while desktop.poll() is None and monotonic() < deadline:
+                    windows = subprocess.run([xdotool, "search", "--onlyvisible", "--name", title],
+                                             capture_output=True, timeout=5)
+                    if windows.returncode == 0 and windows.stdout.strip() and desktop.poll() is None:
+                        print(f"{launcher.name}: opened its main window on X11.", flush=True)
+                        return
+                    sleep(0.1)
+                log.seek(0)
+                require(False, f"Desktop window did not appear (exit status {desktop.poll()}).\n{log.read()[-1800:]}")
+            finally:
+                if desktop.poll() is None:
+                    desktop.terminate()
+                    try:
+                        desktop.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        desktop.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--desktop", action="store_true", help="require the bundled desktop window on X11")
     args = parser.parse_args()
     require(sys.platform == "linux", "Verify the archive on Linux.")
     source = args.archive.resolve(strict=True)
@@ -39,8 +76,11 @@ def main():
         require((bundle / "REVISION.txt").read_text(encoding="ascii").strip() == git("rev-parse", "HEAD"),
                 "Archive revision differs from the checkout.")
         cli = bundle / "aidefender-cli"
-        require(os.access(bundle / "AI-Defender", os.X_OK), "Desktop entry point is not executable.")
+        desktop = bundle / "AI-Defender"
+        require(os.access(desktop, os.X_OK), "Desktop entry point is not executable.")
         require(run([cli, "--version"], scratch, env=clean).stdout.strip() == version, "CLI version mismatch.")
+        if args.desktop:
+            check_desktop(desktop, scratch, clean, version)
         project = scratch / "Мой проект"
         project.mkdir()
         config = project / ".npmrc"

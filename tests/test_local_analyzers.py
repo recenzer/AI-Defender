@@ -161,12 +161,12 @@ class LocalAuditTests(unittest.TestCase):
                          {"zizmor": "skipped", "trivy": "skipped", "deployment": "completed"})
 
 
-@unittest.skipUnless(os.environ.get("AIDEFENDER_TEST_LOCAL_ANALYZERS") == "1", "requires prepared Windows binaries and Trivy DB")
+@unittest.skipUnless(os.environ.get("AIDEFENDER_TEST_LOCAL_ANALYZERS") == "1", "requires prepared native binaries and Trivy DB")
 class NativeLocalAuditTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
 
     def workflow(self, name, content):
         path = self.root / ".github" / "workflows" / name

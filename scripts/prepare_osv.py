@@ -165,12 +165,15 @@ def main():
     parser.add_argument("--ecosystem", action="append", choices=ECOSYSTEMS)
     parser.add_argument("--linux", action="store_true", help="include Debian, Ubuntu LTS and Alpine databases")
     args = parser.parse_args()
+    if sys.platform == "darwin" and not args.refresh_databases:
+        parser.error("Use scripts/prepare_macos_tools.py first, then run this script with --refresh-databases.")
     output = args.output.resolve()
     ecosystems = tuple(dict.fromkeys(args.ecosystem)) if args.ecosystem else PROJECT_ECOSYSTEMS
     if args.linux:
         ecosystems = tuple(dict.fromkeys((*ecosystems, *sorted(DISTRIBUTION_DATABASES))))
     if args.refresh_databases:
-        if not output.is_dir() or not (output / OSV_FILE.filename).is_file():
+        binary = "osv-scanner" if sys.platform == "darwin" else OSV_FILE.filename
+        if not output.is_dir() or not (output / binary).is_file():
             raise SystemExit("Prepare the OSV directory first.")
         for ecosystem in ecosystems:
             database(None, output, ecosystem)
