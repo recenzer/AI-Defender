@@ -24,7 +24,8 @@ def metadata(version="1.10.0", **fields):
 class PortableUpdates(unittest.TestCase):
     def lookup(self, document, installed="1.9.9"):
         with patch.object(updates, "_open", return_value=BytesIO(json.dumps(document).encode())), \
-                patch.object(updates, "_package_format", return_value=("windows-x64.zip", ".exe")):
+                patch.object(updates, "_package_format", return_value=("windows-x64.zip", ".exe")), \
+                patch.object(updates, "_native_format", return_value=updates._WINDOWS_SETUP):
             return updates.latest_release(installed)
 
     def test_selects_newer_stable_version_and_exact_platform_archive(self):
@@ -42,7 +43,7 @@ class PortableUpdates(unittest.TestCase):
         setup = updates.Release("1.10.0", "AI-Defender-1.10.0-windows-x64-Setup.exe")
         asset = dict(archive, name=setup.filename, browser_download_url=setup.download_url)
         doc["assets"] = [archive, asset]
-        self.assertTrue(self.lookup(doc).windows_setup)
+        self.assertTrue(self.lookup(doc).native_installer)
         doc["assets"] = [archive, dict(asset, digest=None)]
         self.assertEqual(self.lookup(doc).filename, archive["name"])
 
@@ -60,6 +61,7 @@ class PortableUpdates(unittest.TestCase):
                 return str(download)
 
             with patch.object(updates, "_package_format", return_value=("windows-x64.zip", ".exe")), \
+                    patch.object(updates, "_native_format", return_value=updates._WINDOWS_SETUP), \
                     patch.object(updates, "mkdtemp", side_effect=create_stage):
                 for body, reason in ((b"x" * len(payload), "integrity"), (payload[:-1], "integrity"),
                                      (payload, None)):
@@ -73,6 +75,45 @@ class PortableUpdates(unittest.TestCase):
                             self.assertEqual(launcher, download / release.filename)
                             self.assertEqual(launcher.read_bytes(), payload)
                     self.assertFalse(current.parent.exists())
+
+    def test_native_assets_match_platform_and_architecture(self):
+        doc = metadata()
+        doc["assets"] = []
+        for suffix in updates._NATIVE_FORMATS.values():
+            release = updates.Release("1.10.0", f"AI-Defender-1.10.0-{suffix}")
+            doc["assets"].append(dict(name=release.filename, digest="sha256:" + "a" * 64, size=1,
+                                      state="uploaded", browser_download_url=release.download_url))
+        for (system, arch), suffix in updates._NATIVE_FORMATS.items():
+            with self.subTest(system=system, arch=arch), \
+                    patch.object(updates.sys, "platform", system), \
+                    patch.object(updates.platform, "machine", return_value=arch), \
+                    patch.object(updates, "_open", return_value=BytesIO(json.dumps(doc).encode())):
+                self.assertEqual(updates.latest_release("1.9.9").filename, f"AI-Defender-1.10.0-{suffix}")
+
+    @unittest.skipIf(os.name == "nt", "AppImage replacement uses Linux file semantics")
+    def test_appimage_replacement_rolls_back_if_it_cannot_start(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            current = work / "AI-Defender.AppImage"
+            original = b"\x7fELF1234AI\x02old"
+            current.write_bytes(original)
+            stage = work / "download"
+            stage.mkdir()
+            image = stage / "AI-Defender-90.0.0-linux-x86_64.AppImage"
+            image.write_bytes(b"new")
+            release = updates.Release("90.0.0", image.name)
+            with patch.dict(os.environ, {"APPIMAGE": str(current)}), \
+                    patch.object(updates, "_native_format", return_value=updates._LINUX_APPIMAGE):
+                with patch.object(updates, "launch_update", side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        updates.launch_native(release, image)
+                self.assertEqual(current.read_bytes(), original)
+                with patch.object(updates, "launch_update") as launch:
+                    updates.launch_native(release, image)
+                self.assertEqual(current.read_bytes(), b"new")
+                self.assertTrue(os.access(current, os.X_OK))
+                self.assertFalse(image.exists())
+                launch.assert_called_once_with(current)
 
     def test_missing_digest_or_unexpected_url_keeps_only_the_release_page(self):
         doc = metadata()

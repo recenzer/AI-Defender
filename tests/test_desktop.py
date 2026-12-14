@@ -196,7 +196,7 @@ class NativeDesktop(unittest.TestCase):
         manager = self.window.updater
         manager.release = release
         with patch.object(updates, "install_release", return_value=launcher) as install, \
-                patch.object(updates, "launch_update") as launch, \
+                patch.object(updates, "launch_native") as launch, \
                 patch("aidefender.update_dialog.webbrowser.open") as browser, \
                 patch.object(self.root, "destroy") as close:
             with patch.object(self.desktop.sys, "frozen", True, create=True):
@@ -212,7 +212,7 @@ class NativeDesktop(unittest.TestCase):
             self.pump(lambda: close.called)
             install.assert_called_once_with(release, Path(sys.executable), replace=False,
                                             progress=ANY, cancelled=ANY)
-            launch.assert_called_once_with(launcher)
+            launch.assert_called_once_with(release, launcher)
             browser.assert_not_called()
 
     def test_update_progress_and_cancel_return_manager_to_a_retryable_state(self):

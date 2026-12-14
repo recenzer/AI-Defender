@@ -13,6 +13,7 @@ from time import monotonic, sleep
 import tomllib
 
 from build_release import ROOT, git
+from verify_installer_update import verified_update
 
 
 def command(*args, **kwargs):
@@ -38,13 +39,14 @@ def main():
         if archive.suffix == ".dmg":
             mount = work / "mounted"
             mount.mkdir()
-            command("/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, archive)
-            try:
-                assert (mount / "Applications").readlink() == Path("/Applications")
-                command("/usr/bin/ditto", mount / "AI-Defender.app", work / "AI-Defender.app")
-                (work / "REVISION.txt").write_bytes((mount / "REVISION.txt").read_bytes())
-            finally:
-                command("/usr/bin/hdiutil", "detach", mount)
+            with verified_update(archive) as (_, staged):
+                command("/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, staged)
+                try:
+                    assert (mount / "Applications").readlink() == Path("/Applications")
+                    command("/usr/bin/ditto", mount / "AI-Defender.app", work / "AI-Defender.app")
+                    (work / "REVISION.txt").write_bytes((mount / "REVISION.txt").read_bytes())
+                finally:
+                    command("/usr/bin/hdiutil", "detach", mount)
             node = work / "AI-Defender.app" / "Contents" / "Resources" / "site" / "node"
             sys.path.insert(0, str(ROOT))
             from aidefender.tool_files import platform_tool
