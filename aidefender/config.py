@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import partial
 from pathlib import PurePosixPath
 from shlex import shlex
 
@@ -372,19 +373,23 @@ def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
     return findings
 
 
-def _workflow(path: str, entries: list[_Entry]) -> list[Finding]:
+def _workflow(path: str, entries: list[_Entry], *, composite: bool = False) -> list[Finding]:
+    if composite and not any(entry.path == ("runs", "using") and entry.value == "composite"
+                             and not entry.opaque for entry in entries):
+        return []
     findings = []
     for entry in entries:
         if entry.opaque:
             continue
         option = entry.path
-        job_key = len(option) == 3 and option[0] == "jobs"
-        if (option == ("permissions",) or job_key and option[-1] == "permissions") and entry.value == "write-all":
+        job_key = not composite and len(option) == 3 and option[0] == "jobs"
+        if not composite and (option == ("permissions",) or job_key and option[-1] == "permissions") and entry.value == "write-all":
             findings.append(_finding(
                 path, entry.line, "CFG-GHA-WRITE-ALL", "high", "A workflow grants broad write permissions to its default token.",
                 "List the minimum permissions required and restrict write access to individual jobs.",
             ))
-        step_uses = len(option) == 5 and option[0] == "jobs" and option[2:] == ("steps", _LIST, "uses")
+        step_uses = (option == ("runs", "steps", _LIST, "uses") if composite else
+                     len(option) == 5 and option[0] == "jobs" and option[2:] == ("steps", _LIST, "uses"))
         if not (step_uses or job_key and option[-1] == "uses"):
             continue
         value = entry.value
@@ -643,6 +648,8 @@ def scan_config(path: str, text: str) -> list[Finding]:
         handler = _compose
     elif filename.parent.parts[-2:] == (".github", "workflows"):
         handler = _workflow
+    elif basename in {"action.yml", "action.yaml"}:
+        handler = partial(_workflow, composite=True)
     else:
         handler = _kubernetes
     findings.extend(finding for document in documents for finding in handler(path, document))

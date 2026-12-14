@@ -1,5 +1,21 @@
 # Desktop release verification
 
+## Build a verified candidate in one command
+
+On Windows x64, run `py -3.12 -B scripts/build.py`. On Ubuntu 24.04 x86-64, run
+`python3.12 -B scripts/build.py` after installing the Linux prerequisites below.
+The script builds the package for its current OS. It installs the pinned build
+tools into a temporary Python environment, builds from the committed revision,
+runs the matching release verifier, and prints the directory of verified files.
+It does not publish to GitHub. Windows verification also needs Git and Node.js
+24+ on PATH.
+
+Use `--output` to choose a new output directory, `--use-current-env` with an
+existing pinned build environment, or `--wheelhouse` with local copies of the
+pinned wheels. Without `--output`, final archives stay in a system temporary
+directory for review. Intermediate files are removed. A failed verification
+does not copy any package to the requested output.
+
 ## Build and verify the Linux archive
 
 Use Ubuntu 24.04 x86-64 or its WSL2 distribution. Install CPython 3.12 with `python3-venv` and `python3-tk`, plus Git and binutils. Keep the build and extracted application on a Linux filesystem so the executable bits and relative symlinks stay intact.

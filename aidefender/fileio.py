@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import stat
 
+from .scan_control import checkpoint
+
 
 def is_link(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
@@ -52,6 +54,7 @@ def copy_regular(path: Path, destination: Path, limit: int, expected: os.stat_re
     with open_regular(path, limit, expected) as (handle, _), destination.open("xb") as target:
         remaining = expected.st_size
         while remaining:
+            checkpoint()
             block = handle.read(min(remaining, 1024 * 1024))
             if not block:
                 raise ValueError("input changed while copying")

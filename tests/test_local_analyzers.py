@@ -13,7 +13,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from aidefender.image_audit import coalesce_dependencies
-from aidefender.model import DependencyFinding
+from aidefender.model import DependencyFinding, Finding
 from aidefender.reports import DependencyGroup, _report
 from aidefender.scan import scan_project
 from aidefender.workflow_audit import _parsed
@@ -100,9 +100,28 @@ class LocalAuditTests(unittest.TestCase):
                     "locations": [{"symbolic": {"kind": "Primary", "key": {"Local": {"verbatim_path": path}}},
                                    "concrete": {"location": {key: {"row": row} for key in ("start_point", "end_point")}}}]}
 
-        native = {("CFG-GHA-MUTABLE-ACTION", path): {7}}
-        result = _parsed([item(6), item(8)], {path: 10}, native)
-        self.assertEqual([(entry.rule, entry.line) for entry in result], [("ZIZMOR-unpinned-uses", 9)])
+        base = Finding("CFG-GHA-MUTABLE-ACTION", "medium", path, 7, "Workflow reference", "Pin reference")
+        native = {(base.rule, path): {base}}
+        result = sorted(_parsed([item(6), item(8)], {path: 10}, native), key=lambda entry: entry.line)
+        self.assertEqual([(entry.rule, entry.line) for entry in result],
+                         [(base.rule, 7), ("ZIZMOR-unpinned-uses", 9)])
+        self.assertEqual(result[0].sources, ("builtin", "zizmor"))
+        self.assertEqual(result[0].severity, "high")
+        self.assertEqual(result[1].sources, ("zizmor",))
+
+    def test_project_reports_one_workflow_finding_with_both_sources(self):
+        self.workflow("test.yml", "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@main\n")
+        path = ".github/workflows/test.yml"
+        entry = {"ident": "unpinned-uses", "determinations": {"severity": "High"},
+                 "locations": [{"symbolic": {"kind": "Primary", "key": {"Local": {"verbatim_path": path}}},
+                                "concrete": {"location": {key: {"row": 3} for key in ("start_point", "end_point")}}}]}
+        with patch("aidefender.workflow_audit.verified_tool", return_value="zizmor"), \
+                patch("aidefender.workflow_audit.run_json", return_value=[entry]):
+            result = scan_project(self.root, local_analyzers=True)
+        same_file = [item for item in result.findings if item.path == path]
+        self.assertEqual(len(same_file), 1)
+        self.assertEqual(same_file[0].sources, ("builtin", "zizmor"))
+        self.assertIn("Встроенная проверка · zizmor", _report(result)[2])
 
     def test_merge_requires_exact_version_and_advisory(self):
         def hit(engine, file, version, severity):
@@ -117,7 +136,9 @@ class LocalAuditTests(unittest.TestCase):
         self.assertEqual(len(merged), 2)
         self.assertEqual(merged[0].locations, ("first.tar", "package-lock.json", "second.tar"))
         self.assertEqual(merged[0].severity, "high")
-        self.assertEqual(merged[1], entries[-1])
+        self.assertEqual(merged[0].sources, ("osv", "trivy"))
+        self.assertEqual(merged[1].version, entries[-1].version)
+        self.assertEqual(merged[1].sources, ("trivy",))
 
     def test_missing_tool_and_database_indicate_incomplete(self):
         image_fixture(self.root / "source.tar")

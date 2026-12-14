@@ -8,6 +8,7 @@ import os
 import stat
 
 from .model import Finding, SEVERITY
+from .scan_control import checkpoint
 from .inventory import LOCK_LIMIT
 from .secrets import scan_secrets, secret_matches
 from .fileio import is_link, read_regular
@@ -53,6 +54,7 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
     from .route_review import ProjectRoutes
     from .source import scan_source
 
+    checkpoint()
     if not root.is_dir() or is_link(root.lstat()):
         raise ValueError("scan root must be a local directory, not a link")
     root = root.resolve()
@@ -106,12 +108,14 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
     examined = 0
     total_bytes = 0
     for current, dirs, files in os.walk(root, followlinks=False, onerror=unreadable):
+        checkpoint()
         current = Path(current)
         examined += len(dirs) + len(files)
         if examined > MAX_ENTRIES:
             result.errors += 1
             break
         for name in sorted(dirs + files):
+            checkpoint()
             if next(secret_matches(name), None) is None:
                 continue
             path = (current / name).relative_to(root).as_posix()
@@ -139,6 +143,7 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
                 dirs.remove(dirname)
         dirs.sort()
         for name in sorted(files):
+            checkpoint()
             path = current / name
             relative = path.relative_to(root).as_posix()
             workflow = local_analyzers and workflow_file(relative)
@@ -239,6 +244,7 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
             if progress is not None:
                 progress(result.scanned, len(result.findings))
 
+    checkpoint()
     if not result.scanned and not (result.unread_content or result.errors):
         record([Finding("SCAN.INPUT.INCOMPLETE", "medium", ".", 1,
                         "No supported project files were available for inspection.",
@@ -259,6 +265,10 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
             return result
     if local_analyzers:
         report, findings = workflows.analyze(result.findings, tool_progress)
+        corroborated = {(item.rule, item.path, item.line) for item in findings if "builtin" in item.sources}
+        if corroborated:
+            result.findings = [item for item in result.findings
+                               if (item.rule, item.path, item.line) not in corroborated]
         result.tools.append(report)
         if not record(findings):
             return result
@@ -268,6 +278,8 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
             return result
         result.findings = coalesce_dependencies(result.findings)
     if deployment.inputs or deployment.omitted:
+        if tool_progress:
+            tool_progress("deployment", deployment.inputs)
         report, findings = deployment.analyze()
         result.tools.append(report)
         if not record(findings):

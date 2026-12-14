@@ -2,10 +2,11 @@
 
 from pathlib import Path, PurePosixPath
 import re
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .model import Finding
+from .model import Finding, SEVERITY
 from .tool_files import ToolError, verified_tool
 from .tool_rules import ToolRun
 from .tool_runner import run_json
@@ -57,13 +58,18 @@ def _parsed(records, files, native):
                 start, end = (source[key]["row"] for key in ("start_point", "end_point"))
                 if type(start) is not int or type(end) is not int or not 0 <= start <= end <= files[path]:
                     raise ValueError
-                if any(start + 1 <= line <= end + 1 for line in native.get((_OVERLAPS.get(code), path), ())):
+                matches = [item for item in native.get((_OVERLAPS.get(code), path), ())
+                           if start + 1 <= item.line <= end + 1]
+                if len(matches) == 1:
+                    base, = matches
+                    findings.add(replace(base, sources=("builtin", "zizmor"),
+                                         severity=max(base.severity, severity, key=SEVERITY.__getitem__)))
                     continue
                 message, fix = AUDIT_GUIDE.get(code, (
                     f"Локальный аудит zizmor отметил правило {code}.",
                     f"Проверь отмеченный YAML и описание правила {code} в документации zizmor.",
                 ))
-                findings.add(Finding(f"ZIZMOR-{code}", severity, path, start + 1, message, fix))
+                findings.add(Finding(f"ZIZMOR-{code}", severity, path, start + 1, message, fix, sources=("zizmor",)))
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             raise ToolError("bad_output") from None
     return findings
@@ -89,7 +95,7 @@ class WorkflowAudit:
         native = {}
         for item in base:
             if item.rule in _OVERLAPS.values():
-                native.setdefault((item.rule, item.path), set()).add(item.line)
+                native.setdefault((item.rule, item.path), set()).add(item)
         if progress is not None:
             progress("zizmor", len(self.items))
         findings = set()
@@ -129,4 +135,10 @@ class WorkflowAudit:
             reason = str(error)
         except (OSError, ValueError):
             reason = "failed"
-        return ToolRun("zizmor", "incomplete" if reason else "completed", done, len(findings), reason), list(findings)
+        rows = {}
+        for item in findings:
+            key = item.rule, item.path, item.line, item.sources
+            previous = rows.get(key)
+            if previous is None or SEVERITY[item.severity] > SEVERITY[previous.severity]:
+                rows[key] = item
+        return ToolRun("zizmor", "incomplete" if reason else "completed", done, len(rows), reason), list(rows.values())

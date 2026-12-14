@@ -8,6 +8,8 @@ import stat
 import sys
 
 from .fileio import is_link
+from .scan_control import checkpoint, current_cancel
+from .updates import installation_root
 
 
 @dataclass(frozen=True)
@@ -60,7 +62,7 @@ def tools_dir() -> Path:
     if "AIDEFENDER_TOOLS_DIR" in os.environ:
         return Path(os.environ["AIDEFENDER_TOOLS_DIR"])
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "tools"
+        return installation_root(Path(sys.executable)) / "tools"
     return Path(__file__).resolve().parents[1] / "build" / "tools"
 
 
@@ -86,7 +88,14 @@ def verified_tool(key: str) -> Path:
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
                 raise ToolError("untrusted")
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if current_cancel.get() is None:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                hasher = hashlib.sha256()
+                while block := stream.read(1024 * 1024):
+                    checkpoint()
+                    hasher.update(block)
+                digest = hasher.hexdigest()
         if digest != tool.sha256 or not os.path.samestat(info, path.lstat()):
             raise ToolError("untrusted")
     except FileNotFoundError:
@@ -97,7 +106,7 @@ def verified_tool(key: str) -> Path:
 
 
 def local_analyzers_prepared():
-    if getattr(sys, "frozen", False) and (Path(sys.executable).parent / "LOCAL-ANALYZERS-PREVIEW.txt").is_file():
+    if getattr(sys, "frozen", False) and (installation_root(Path(sys.executable)) / "LOCAL-ANALYZERS-PREVIEW.txt").is_file():
         return True
     return any((tools_dir() / name).is_dir() for name in LOCAL_FILES)
 

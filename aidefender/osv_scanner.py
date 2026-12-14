@@ -209,7 +209,7 @@ def _result(data, packages, context=None):
                 f"{shown_name} {shown_version} ({eco}) совпадает с записью {label}.{alias_note}{source_count}{severity_note}",
                 "Проверь запись OSV, обнови пакет до исправленной версии и повтори сканирование.",
                 eco, shown_name, shown_version, tuple(redact_credentials(location) for location in locations),
-                facts, _fixed_versions(entries, ids, eco, name) if facts else (),
+                facts, _fixed_versions(entries, ids, eco, name) if facts else (), sources=("osv",),
             ))
     return findings, len(reported)
 
@@ -274,11 +274,10 @@ def _query(exe, cache, packages, *, timeout=80):
             command += ["--lockfile", "osv-scanner:" + str(source)]
         source.write_text(json.dumps(body), encoding="utf-8")
         environment = {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": str(cache)}
-        if any(eco.startswith("Ubuntu:") for eco, _, _ in packages):
-            environment.update(GOMEMLIMIT="384MiB", GOMAXPROCS="2")
+        environment.update(GOMEMLIMIT="384MiB", GOMAXPROCS="2")
         return run_json(command, root, allowed=(0, 1, 127, 128), timeout=timeout, object_output=True,
                         return_status=True, max_output=24 * 1024 * 1024,
-                        env_extra=environment)
+                        env_extra=environment, max_rss=768 * 1024**2)
 
 
 def _ubuntu_results(exe, cache, packages):
