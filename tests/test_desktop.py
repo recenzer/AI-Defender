@@ -129,6 +129,40 @@ class NativeDesktop(unittest.TestCase):
         self.assertIs(self.window.project_baseline, previous)
         self.assertFalse(self.window.cancel_scan.winfo_ismapped())
 
+    def test_update_button_is_only_visible_with_a_new_release(self):
+        manager = self.window.updater
+        self.assertFalse(manager.button.winfo_ismapped())
+        for release in (None, self.desktop.updates.Release("90.0.0"), None):
+            with patch.object(self.desktop.updates, "latest_release", return_value=release):
+                manager.check(automatic=True)
+                self.pump(lambda: manager.timer is None)
+            self.root.update()
+            self.assertEqual(bool(manager.button.winfo_ismapped()), release is not None)
+
+    def test_extended_scan_prepares_only_after_consent_then_reuses_the_pack(self):
+        calls = []
+        self.window.extended.set(True)
+
+        def prepare(progress):
+            calls.append("prepare")
+            progress("ruff")
+
+        def scan(*_args, **_kwargs):
+            calls.append("scan")
+            return Scan(scanned=1)
+
+        setup = self.desktop.macos_setup
+        with TemporaryDirectory() as folder, \
+                patch.object(setup, "should_offer", side_effect=(True, False)), \
+                patch.object(setup, "install", side_effect=prepare), \
+                patch.object(self.desktop.messagebox, "askyesno", return_value=True) as consent, \
+                patch.object(self.desktop, "scan_project", side_effect=scan):
+            for _ in range(2):
+                self.window.start(Path(folder))
+                self.pump(lambda: not self.window.running)
+        consent.assert_called_once()
+        self.assertEqual(calls, ["prepare", "scan", "scan"])
+
     def test_update_manager_installs_alongside_and_shows_release_notes(self):
         updates = self.desktop.updates
         release = updates.Release("90.0.0", "archive.zip", notes="Описание тестового релиза")

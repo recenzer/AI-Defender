@@ -27,7 +27,8 @@ capture the opened window. GitHub Actions runs this check on both architectures.
 The bundle uses ad-hoc signing. Gatekeeper may require first-launch approval
 in System Settings under Privacy & Security. Developer ID signing and Apple
 notarization are separate from this build.
-Prepared local analyzers can be placed in a `tools` directory next to the app
+The first extended desktop scan offers to download verified analyzers and public database caches.
+Prepared local analyzers can also be placed in a `tools` directory next to the app
 or under `~/Library/Application Support/AI-Defender/tools`.
 
 ## Build and verify the Linux archive

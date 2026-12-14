@@ -19,8 +19,9 @@ class UpdateManager:
         self.timer = None
         self.cancel_install = None
         self.panel = None
-        self.button = ttk.Button(header, style="Hint.TButton", text="Обновления", command=self.open)
+        self.button = ttk.Button(header, style="Hint.TButton", text="Обновить", command=self.open)
         self.button.grid(row=0, column=4, sticky="e", padx=(8, 0))
+        self.button.grid_remove()
 
     def close(self):
         if self.cancel_install is not None:
@@ -96,7 +97,10 @@ class UpdateManager:
 
         def done(release, error):
             self.release = release
-            self.button.configure(text="Обновить" if release else "Обновления")
+            if release:
+                self.button.grid()
+            else:
+                self.button.grid_remove()
             if self.panel is not None:
                 if release:
                     self._offer()

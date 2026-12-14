@@ -10,7 +10,7 @@ from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
-from . import __version__, updates
+from . import __version__, macos_setup, updates
 from .app_icon import shield_png
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
@@ -41,7 +41,9 @@ _DOCKER_HELP = (
 _EXTENDED_HELP = (
     "В проекте Ruff проверит Python, Hadolint проверит Dockerfile.\n\n"
     "На сервере добавятся лимиты SSH, состояние контейнеров, журналы и память. "
-    "Дополнительных запросов к сайту нет. Анализаторы автоматически не скачиваются."
+    "Дополнительных запросов к сайту нет."
+    + (" На Mac приложение предложит скачать анализаторы перед первым сканом."
+       if sys.platform == "darwin" else "")
 )
 _INTRO = {
     "site": (
@@ -541,7 +543,8 @@ class _Window:
         self.again.grid()
         self.project_hint.configure(text="Перепроверка сравнивает отчёты.")
         self._schedule_fit()
-        self.start_check(_show_path(str(path)), "Проверяю файлы…", self.scan, path, cancellable=True)
+        self.start_check(_show_path(str(path)), "Проверяю файлы…", self.scan, path,
+                         cancellable=True, prepare_tools=True)
 
     def read_server_target(self):
         if self.running:
@@ -598,7 +601,8 @@ class _Window:
 
     def run_server(self, target: ServerTarget):
         count = sum((target.include_web, target.include_ssh, target.include_docker))
-        self.start_check(_server_label(target), "Идёт проверка…", self.scan_server, target, total=count)
+        self.start_check(_server_label(target), "Идёт проверка…", self.scan_server, target, total=count,
+                         prepare_tools=target.include_ssh or target.include_docker)
 
     def _controls(self, busy):
         for control in (self.site_address, self.site_button, self.choose, self.again, self.remote_option, self.ssh_target,
@@ -616,13 +620,21 @@ class _Window:
             self.summary.configure(text="Останавливаю проверку…")
             self.cancel_scan.state(["disabled"])
 
-    def start_check(self, label, title, worker, target, total=0, *, summary=None, cancellable=False):
+    def start_check(self, label, title, worker, target, total=0, *, summary=None, cancellable=False,
+                    prepare_tools=False):
         if self.running:
             return
-        self.running = True
-        self.project_cancel = Event() if cancellable else None
         self.using_extra = self.extended.get()
         self._hide_tips()
+        install = prepare_tools and self.using_extra and macos_setup.should_offer() and messagebox.askyesno(
+            "Расширенные проверки",
+            "Скачать анализаторы и базы уязвимостей? Понадобится интернет и несколько гигабайт места. "
+            "Проверка начнётся после загрузки и будет выполняться офлайн для файлов проекта. "
+            "Если пропустить загрузку, приложение выполнит доступные проверки.",
+            parent=self.root, default=messagebox.YES,
+        )
+        self.running = True
+        self.project_cancel = Event() if cancellable or install else None
         self._controls(True)
         self.active_label = label
         self.partial = {}
@@ -631,16 +643,37 @@ class _Window:
             summary = f"Получено ответов 0 из {total}" if total else "Читаю доступные файлы…"
         self._display(label, title, summary, "", ready=False)
         self.progress_row.grid()
-        if cancellable:
+        if cancellable or install:
             self.cancel_scan.state(["!disabled"])
             self.cancel_scan.grid()
-        if total:
+        if total and not install:
             self.progress.configure(mode="determinate", value=0, maximum=total)
         else:
             self.progress.configure(mode="indeterminate", value=0, maximum=100)
             self.progress.start(18)
-        Thread(target=worker, args=(target,), daemon=not cancellable).start()
+        if install:
+            self.status.configure(text="Подготовка анализаторов…")
+            self.summary.configure(text="Подключаюсь к источникам анализаторов и баз…")
+            task = lambda: self._prepare_then_check(title, worker, target)
+        else:
+            task = lambda: worker(target)
+        Thread(target=task, daemon=self.project_cancel is None).start()
         self.poll_timer = self.root.after(40, self.poll)
+
+    def _prepare_then_check(self, title, worker, target):
+        try:
+            with scan_cancellation(self.project_cancel):
+                macos_setup.install(lambda name: self.results.put(("prepare", name)))
+                checkpoint()
+        except ScanCancelled:
+            self.results.put(("done", ("Проверка отменена", "Загрузка остановлена. Можно повторить проверку.", "")))
+        except Exception:
+            self.results.put(("done", ("Проверка неполная", "Не удалось подготовить анализаторы",
+                                       "Проверь интернет и свободное место. Повтори проверку, чтобы скачать заново, "
+                                       "или пропусти загрузку для проверки доступными средствами.")))
+        else:
+            self.results.put(("prepared", title))
+            worker(target)
 
     def scan(self, path: Path):
         last = 0.0
@@ -657,9 +690,10 @@ class _Window:
 
         try:
             options = {"extended": True, "tool_progress": tool_progress} if self.using_extra else {}
-            if osv_prepared():
+            mac_extended = self.using_extra and sys.platform == "darwin" and getattr(sys, "frozen", False)
+            if osv_prepared() or mac_extended:
                 options.update(osv=True, tool_progress=tool_progress)
-            if local_analyzers_prepared():
+            if local_analyzers_prepared() or mac_extended:
                 options.update(local_analyzers=True, tool_progress=tool_progress)
             with scan_cancellation(self.project_cancel):
                 scan = scan_project(path, progress=progress, **options)
@@ -685,6 +719,8 @@ class _Window:
             self.results.put(("section", (name, check)))
 
         try:
+            if sys.platform == "darwin" and target.extended and osv_prepared():
+                target = replace(target, check_cve=True)
             result = _report_server(check_server(target, progress=progress), target, fold_dependencies=True)
         except Exception:
             result = ("Проверка неполная", "Не удалось получить результаты",
@@ -701,7 +737,18 @@ class _Window:
                 return
             if kind != "done" and self.project_cancel is not None and self.project_cancel.is_set():
                 continue
-            if kind == "files":
+            if kind == "prepare":
+                self.summary.configure(text=f"Загружаю и проверяю {TOOL_NAMES.get(data, data)}…")
+            elif kind == "prepared":
+                self.status.configure(text=data)
+                if self.total:
+                    self.progress.stop()
+                    self.progress.configure(mode="determinate", value=0, maximum=self.total)
+                    self.cancel_scan.grid_remove()
+                    self.summary.configure(text=f"Получено ответов 0 из {self.total}")
+                else:
+                    self.summary.configure(text="Читаю доступные файлы…")
+            elif kind == "files":
                 self.summary.configure(text=f"Прочитано файлов {data[0]}   ·   Замечаний {data[1]}")
             elif kind == "tool":
                 unit = {"osv": "Версий пакетов", "trivy": "Архивов образов"}.get(data[0], "Файлов")
