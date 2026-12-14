@@ -13,6 +13,10 @@ def main():
         dlls = os.add_dll_directory(sys._MEIPASS)
         if not ctypes.windll.kernel32.SetDllDirectoryW(None):
             raise ctypes.WinError()
+    if getattr(sys, "frozen", False) and sys.platform == "darwin":
+        import certifi
+
+        os.environ.setdefault("SSL_CERT_FILE", certifi.where())
     if Path(sys.executable).stem.casefold() == "aidefender-cli":
         from aidefender.cli import main as run
     else:

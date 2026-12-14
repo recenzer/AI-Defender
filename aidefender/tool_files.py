@@ -61,14 +61,26 @@ class ToolError(Exception):
     """Report only fixed cause identifiers. Paths and tool output may contain secrets."""
 
 
+def macos_managed_tools_dir() -> Path:
+    from .macos_tools import ASSETS, MAC_NAMES
+
+    arch = platform.machine().lower()
+    pins = "".join(ASSETS[arch, key].sha256 for key in MAC_NAMES) if arch in {"arm64", "x86_64"} else arch
+    edition = hashlib.sha256(pins.encode("ascii")).hexdigest()[:12]
+    return Path.home() / "Library" / "Application Support" / "AI-Defender" / f"managed-tools-{edition}"
+
+
 def tools_dir() -> Path:
     if "AIDEFENDER_TOOLS_DIR" in os.environ:
         return Path(os.environ["AIDEFENDER_TOOLS_DIR"])
     if getattr(sys, "frozen", False):
         executable = Path(sys.executable)
         if sys.platform == "darwin" and executable.parent.name == "MacOS" and executable.parents[2].suffix == ".app":
+            managed = macos_managed_tools_dir()
+            if managed.is_dir():
+                return managed
             adjacent = executable.parents[3] / "tools"
-            return adjacent if adjacent.is_dir() else Path.home() / "Library" / "Application Support" / "AI-Defender" / "tools"
+            return adjacent if adjacent.is_dir() else managed.with_name("tools")
         return installation_root(executable) / "tools"
     return Path(__file__).resolve().parents[1] / "build" / "tools"
 

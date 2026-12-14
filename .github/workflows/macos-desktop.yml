@@ -11,6 +11,11 @@ on:
       - 'scripts/frozen_main.py'
       - 'pyproject.toml'
   workflow_dispatch:
+    inputs:
+      verify_setup:
+        description: Download and verify the desktop analyzer pack on both Macs
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,7 +24,7 @@ jobs:
   desktop:
     name: Finder launch (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 18
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -57,3 +62,42 @@ jobs:
           path: ${{ runner.temp }}/ad-macos-release
           if-no-files-found: error
           compression-level: 0
+
+      - name: Verify the one-click setup and update button in native Tk
+        if: inputs.verify_setup == true
+        env:
+          AIDEFENDER_TEST_TK: '1'
+          PYTHONPATH: tests
+        run: |
+          python -B -m unittest -v \
+            test_desktop.NativeDesktop.test_extended_scan_prepares_only_after_consent_then_reuses_the_pack \
+            test_desktop.NativeDesktop.test_update_button_is_only_visible_with_a_new_release
+
+      - name: Prepare the analyzer pack and verify Composer with network denied
+        if: inputs.verify_setup == true
+        env:
+          PYTHONPATH: tests
+        run: |
+          set -euo pipefail
+          export HOME="$(cd "$RUNNER_TEMP" && pwd -P)/ad-desktop-home"
+          mkdir -p "$HOME"
+          python -B - <<'PY'
+          from aidefender.macos_setup import install
+          install(lambda name: print(name, flush=True))
+          PY
+          AIDEFENDER_TOOLS_DIR="$(python -B - <<'PY'
+          from aidefender.tool_files import macos_managed_tools_dir, verified_tool
+          from aidefender.macos_tools import MAC_NAMES
+          from aidefender.macos_setup import _complete
+          from os import environ
+          directory = macos_managed_tools_dir()
+          assert _complete(directory)
+          environ['AIDEFENDER_TOOLS_DIR'] = str(directory)
+          for key in MAC_NAMES:
+              verified_tool(key)
+          print(directory)
+          PY
+          )"
+          export AIDEFENDER_TOOLS_DIR
+          /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
+            python -B -m unittest -v test_osv_scanner.DependencyIntegrationTests.test_composer_lock_with_extended_offline_cli
