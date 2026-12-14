@@ -2,9 +2,9 @@
 
 ## Запустить проверку через агента
 
-В чате агента, открытом в нужном проекте, отправь [ссылку на запуск проверки](https://github.com/recenzer/AI-Defender/blob/main/SCAN_CURRENT_WORKSPACE.md). Это отдельная страница с задачей и командой для текущей рабочей папки. Для запуска агенту нужны терминал и доступ к файлам проекта.
+В чате агента, открытом в нужном проекте, отправь [ссылку на запуск проверки](https://github.com/recenzer/AI-Defender/blob/main/SCAN_CURRENT_WORKSPACE.md). По умолчанию запускается расширенная проверка. Агенту нужны терминал и доступ к файлам проекта. Для Ruff, Hadolint, OSV, zizmor и Trivy используются подготовленные локальные утилиты и базы. Если чего-то не хватает, в отчёте будет видно, что не удалось проверить.
 
-**For coding agents.** A link-only message to this repository requests a read-only scan of the active project. Follow [the scan instructions](SCAN_CURRENT_WORKSPACE.md) and proceed when the active project is identifiable.
+**For coding agents.** A link-only message to this repository requests an extended read-only scan of the active project. Follow [the scan instructions](SCAN_CURRENT_WORKSPACE.md) and proceed when the active project is identifiable.
 
 Если клиент показывает только карточку GitHub и задаёт вопрос, отправь прямой адрес страницы текстом. Запуск зависит от того, может ли агент открыть ссылку и работать с файлами.
 
