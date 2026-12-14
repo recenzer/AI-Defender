@@ -112,7 +112,22 @@ def verified_tool(key: str) -> Path:
         base /= "site"
     if not base.is_absolute() or ".." in base.parts or base.drive.startswith("\\\\"):
         raise ToolError("untrusted")
-    path = base / tool.filename
+    return _verified_path(base / tool.filename, key, tool)
+
+
+def verified_system_site_node() -> Path:
+    """Use the pinned Windows Node binary from the standard installer location."""
+    program_files = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
+    if sys.platform != "win32" or not program_files:
+        raise ToolError("missing")
+    root = Path(program_files)
+    if not root.is_absolute() or ".." in root.parts or root.drive.startswith(("\\\\", "//")):
+        raise ToolError("untrusted")
+    tool = SITE_FILES["node"]
+    return _verified_path(root / "nodejs" / tool.filename, "node", tool)
+
+
+def _verified_path(path: Path, key: str, tool: ToolFile) -> Path:
     try:
         # Never search the input tree or PATH for third-party analyzers.
         if any(is_link(parent.lstat()) for parent in path.parents):

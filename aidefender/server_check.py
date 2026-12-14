@@ -29,7 +29,7 @@ from .osv_scanner import analyze_packages
 from .process_env import system_process_env
 from .site_tools import analyze_response
 from .ssh_snapshot import check_ssh_snapshot
-from .tool_files import ToolError, verified_tool
+from .tool_files import ToolError, verified_system_site_node, verified_tool
 from .tool_rules import ToolRun
 
 
@@ -262,7 +262,12 @@ def _inspect_web(url: str | None, *, extended=False, site=False) -> Check:
         try:
             node = str(verified_tool("node"))
         except ToolError as error:
-            return Check(issue="site_runtime_" + str(error))
+            if sys.platform != "win32" or str(error) != "missing":
+                return Check(issue="site_runtime_" + str(error))
+            try:
+                node = str(verified_system_site_node())
+            except ToolError as system_error:
+                return Check(issue="site_runtime_" + str(system_error))
     else:
         node = _tool("node")
     if node is None or not _RUNTIME.is_file():
