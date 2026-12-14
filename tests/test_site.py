@@ -19,9 +19,11 @@ class WebsiteCapture(unittest.TestCase):
             for url in ("http://example.test", "https://127.0.0.1", "https://a@example.test"):
                 with self.assertRaises(ValueError):
                     server_check.check_site(url)
-            with patch.object(server_check, "verified_tool", side_effect=server_check.ToolError("missing")):
-                check = server_check.check_site("example.test")
-            self.assertEqual(check.issue, "site_runtime_missing")
+            with patch.object(server_check.sys, "platform", "win32"), \
+                    patch.object(server_check, "verified_tool", side_effect=server_check.ToolError("missing")):
+                self.assertEqual(server_check.check_site("example.test").issue, "site_runtime_missing")
+            with patch.object(server_check.sys, "platform", "linux"), patch.object(server_check, "_tool", return_value=None):
+                self.assertEqual(server_check.check_site("example.test").issue, "web_runner")
             run.assert_not_called()
 
     def test_matchers_receive_only_selected_values(self):
@@ -32,6 +34,16 @@ class WebsiteCapture(unittest.TestCase):
         ])
         self.assertEqual(fields, [["permissions-policy", "camera=(), geolocation=()"],
                                   ["content-security-policy-report-only", "present"]])
+
+    def test_linux_uses_system_node_with_the_basic_capture(self):
+        response = json.dumps(html(FIXED_POLICY)).encode()
+        with patch.object(server_check.sys, "platform", "linux"), \
+                patch.object(server_check, "_tool", return_value="/usr/bin/node"), \
+                patch.object(server_check, "_run", return_value=(0, response, b"")) as run:
+            check = server_check.check_site("example.test")
+        self.assertFalse(check.incomplete)
+        self.assertEqual(run.call_args.args[0][0], "/usr/bin/node")
+        self.assertEqual(run.call_args.args[0][2], "read-http")
 
     def test_certificate_expiration_is_reported_with_a_fixed_clock(self):
         now = 1_800_000_000

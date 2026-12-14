@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
 from urllib.parse import urlsplit
+import sys
 
 from .container_snapshot import check_container_snapshot
 from .extended_snapshot import SESSION_HINTS, extended_http, extra_docker, extra_ssh
@@ -25,6 +26,7 @@ from .linux_inventory import (OS_PATHS, OS_RELEASE_LIMIT, PACKAGE_DB_LIMIT, Inve
                               distribution, identities, single_tar_file)
 from .model import Finding
 from .osv_scanner import analyze_packages
+from .process_env import system_process_env
 from .site_tools import analyze_response
 from .ssh_snapshot import check_ssh_snapshot
 from .tool_files import ToolError, verified_tool
@@ -217,7 +219,7 @@ def _tool(name: str) -> str | None:
 def _run(args: list[str], timeout: float, *, max_output=None) -> tuple[int, bytes, bytes]:
     max_output = _MAX_OUTPUT if max_output is None else max_output
     deadline = monotonic() + timeout
-    env = os.environ.copy()
+    env = system_process_env()
     env.pop("NODE_OPTIONS", None)
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           env=env, bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
@@ -296,7 +298,7 @@ def check_site(address: str) -> Check:
     """Check only the supplied public HTTPS page and analyze the captured response locally."""
     url = selected_target(address, "", web=True, ssh=False, docker=False).web
     try:
-        return _inspect_web(url, site=True)
+        return _inspect_web(url, site=sys.platform != "linux")
     except _CaptureError as error:
         return Check(issue=str(error))
     except (OSError, ValueError, RecursionError):
@@ -473,7 +475,7 @@ def check_server(target: ServerTarget, *, progress: Callable[[str, Check], None]
         tasks = {}
         options = {"extended": True} if target.extended else {}
         if target.include_web:
-            website_options = {"site": True} if target.site_tools else options
+            website_options = {"site": True} if target.site_tools and sys.platform != "linux" else options
             tasks[executor.submit(_inspect_web, target.web, **website_options)] = "web"
         remote_options = {**options, "cve": True} if target.check_cve else options
         if target.include_ssh:

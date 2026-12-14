@@ -170,7 +170,7 @@ def _site_issue(issue):
     return {
         "web_unavailable": "Укажи конечный HTTPS-адрес, который открывает публичную HTML-страницу с кодом 200.",
         "site_runtime_missing": "Файл Node.js отсутствует. Проверь папку tools рядом с программой.",
-        "site_runtime_untrusted": "Файл Node.js изменился. Возьми целую копию тестовой сборки.",
+        "site_runtime_untrusted": "Файл Node.js не прошёл проверку целостности. Подготовь комплект tools/site заново.",
         "site_runtime_platform": "Для проверки сайта нужна сборка Windows x64.",
     }.get(issue, _SERVER_ISSUES.get(issue, _SERVER_ISSUES["invalid_snapshot"]))
 

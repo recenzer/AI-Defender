@@ -1,4 +1,23 @@
-# Windows release verification
+# Desktop release verification
+
+## Build and verify the Linux archive
+
+Use Ubuntu 24.04 x86-64 or its WSL2 distribution. Install CPython 3.12 with `python3-venv` and `python3-tk`, plus Git and binutils. Keep the build and extracted application on a Linux filesystem so the executable bits and relative symlinks stay intact.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: --require-hashes -r scripts/linux-requirements.txt
+work="$(mktemp -d)"
+.venv/bin/python -B scripts/build_linux.py --output "$work/release"
+version="$(.venv/bin/python -B -m aidefender --version)"
+.venv/bin/python -B scripts/verify_linux.py "$work/release/AI-Defender-$version-linux-x86_64.tar.gz"
+```
+
+The archive contains both native launchers, the bundled Python and Tk runtime, the source revision, and a separate SHA-256 manifest. The verifier extracts it and checks exit codes, JSON, and rule coverage with Python absent from PATH. On WSL2 with WSLg, run `./AI-Defender` from the extracted directory and check a project on the Windows drive. The website check needs system Node.js 24+. SSH and Docker need Linux OpenSSH. The Windows-only external analyzer binaries and advisory databases are prepared separately.
+
+The [Linux release workflow](../.github/workflows/linux-release.yml) builds published stable tags in a runner temporary directory. It verifies the archive before attaching it and the checksum to the GitHub release. Use source tests for ordinary local work. Keep generated release files in a temporary directory for verification.
+
+## Verify the Windows release
 
 Use a trusted checkout on Windows x64, CPython 3.12 x64 with Tk and pip, Git, and Node.js 24+. Run from the repository root in PowerShell. Python 3.11+ is sufficient for ordinary source scans. The specific build tools and Windows binaries here target CPython 3.12.
 
@@ -9,7 +28,8 @@ Keep the tool environment outside the tracked sources. Install the pinned tools 
 ```powershell
 python -I -m venv --without-pip .venv
 python -I -m pip --isolated --python .\.venv\Scripts\python.exe install --only-binary=:all: --require-hashes -r .\scripts\windows-requirements.txt
-.\.venv\Scripts\python.exe -B -X utf8 .\scripts\build_release.py --output .\dist\candidate
+$candidate = Join-Path ([IO.Path]::GetTempPath()) "ai-defender-$([Guid]::NewGuid().ToString('N'))"
+.\.venv\Scripts\python.exe -B -X utf8 .\scripts\build_release.py --output $candidate
 ```
 
 Check each exit code. Choose a new output directory for each build. The builder requires a clean tracked tree and reads the committed files from a Git archive. The result contains a source ZIP, a Windows ZIP with two launchers and their shared directory, a wheel, `REVISION.txt` and `SHA256SUMS.txt`. It never deploys, publishes or signs the files.
@@ -19,7 +39,7 @@ Check each exit code. Choose a new output directory for each build. The builder 
 Run the verifier using the host Python with pip. It executes binaries and tests from the archives, so use only a trusted local build of the checked-out revision. The adjacent checksums detect accidental changes. They cannot establish provenance on their own.
 
 ```powershell
-python -I -B -X utf8 .\scripts\verify_release.py .\dist\candidate
+python -I -B -X utf8 .\scripts\verify_release.py $candidate
 ```
 
 The verifier extracts both ZIP files into a fresh temporary directory. It compares catalogs, exercises a Unicode project path with unsafe, corrected and incomplete inputs, checks the packaged JavaScript collector loads with no request, and verifies the release wheel. It installs the wheel in a separate environment using `--no-deps --no-index`. It replays the release fixtures through each packaged CLI with Python removed from PATH. Source tests and native GUI checks are separate gates.
@@ -59,7 +79,7 @@ python -I -B scripts\prepare_site_tools.py --from-directory C:\path\to\reviewed-
 
 The input directory for `prepare_site_tools.py` must contain the pinned `node.exe`, `aidefender-header-facts.exe`, both npm archives and the Node and Nuclei license files. The script checks sizes and SHA-256 against `aidefender/tool_files.py` and `scripts/prepare_site_tools.py`. The two npm archives come from the npm registry. The helper is built from `tools/sitefacts` with Go 1.27.5 on Windows x64 using `go build -mod=readonly -buildvcs=false -trimpath -ldflags "-s -w -buildid=" -o aidefender-header-facts.exe .`.
 
-Copy `scripts/PREVIEW.txt`, the application license and notice, and the Python and Tk licenses into the preview bundle. Keep both tool directories beside the local executable. The `tools` command checks the three project and CSP packages. Preparing the `tools/site` directory and starting a website check also verify the required website files. An absolute `AIDEFENDER_TOOLS_DIR` lets the Python suite use those same files. Set `AIDEFENDER_TEST_TK=1` to exercise the two tabs and report actions. The website integration test uses a captured response with the real local analyzers. The direct `http-snapshot --extended` command still needs Node.js 24+ on PATH.
+Copy `scripts/PREVIEW.txt`, the application license and notice, and the Python and Tk licenses into the preview bundle. Keep both tool directories beside the local executable. The `tools` command checks the three project and CSP packages. Preparing the `tools/site` directory and starting a website check also verify the required website files. An absolute `AIDEFENDER_TOOLS_DIR` lets the Python suite use those same files. Set `AIDEFENDER_TEST_TK=1` to exercise the two tabs and report display. The website integration test uses a captured response with the real local analyzers. The direct `http-snapshot --extended` command still needs Node.js 24+ on PATH.
 
 To include offline dependency checks, prepare `tools\osv` in the preview bundle and place a copy of the bundled help at `OSV-PREVIEW.txt`. The latter keeps the selected OSV checks visible if the tool directory goes missing.
 

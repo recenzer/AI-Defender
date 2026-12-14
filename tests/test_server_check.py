@@ -22,7 +22,7 @@ class ServerCheckTests(unittest.TestCase):
         target = server_check.parse_target("192.0.2.1")
         self.assertEqual((target.web, target.ssh), (None, "192.0.2.1"))
 
-    def test_termius_ssh_host_and_port_formats(self):
+    def test_ssh_host_and_port_formats(self):
         for value, destination, port in (
             ("deploy@server.example.com:2222", "deploy@server.example.com", 2222),
             ("deploy@192.0.2.4:2222", "deploy@192.0.2.4", 2222),

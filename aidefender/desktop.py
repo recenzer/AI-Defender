@@ -1,4 +1,4 @@
-"""Native Windows interface for read-only project and server checks."""
+"""Desktop interface for read-only project and server checks."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -13,7 +13,7 @@ from . import __version__
 from .app_icon import shield_png
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
-from .nuclei_report import read_report, summarize
+from .nuclei_report import read_report
 from .reports import ReportGroup, _report_site, _SECTIONS, _report, _report_server, _server_label, _show_path
 from .scan import scan_project
 from .scan_diff import comparison
@@ -23,12 +23,12 @@ from .tool_reports import TOOL_NAMES, _report_nuclei
 
 
 _SSH_HELP = (
-    "В Termius открой карточку хоста. Возьми Username, Address и Port.\n\n"
+    "Укажи имя пользователя и адрес сервера.\n\n"
     "Порт 22    deploy@server.example.com\n"
     "Другой порт    deploy@server.example.com:2222\n\n"
-    "Подойдёт и псевдоним из OpenSSH. "
-    "Для SSH и Docker нужен уже настроенный вход по ключу из PowerShell. "
-    "Если ключ в отдельном файле, выбери его на компьютере. Пароль здесь не нужен."
+    "Подойдёт имя хоста из настроек OpenSSH. Сначала проверь вход по ключу "
+    "командой ssh в терминале этой же системы. Если ключ хранится в файле, "
+    "укажи его кнопкой «С ключом…»."
 )
 _DOCKER_HELP = (
     "Проверяются до 24 работающих контейнеров на Linux. "
@@ -215,12 +215,6 @@ class _Window:
         self.extra_option.grid(row=0, column=3, sticky="e")
         self.extra_tooltip = _Tooltip(self.extra_option, _EXTENDED_HELP)
         self.extra_option.bind("<F1>", lambda _: self.extra_tooltip.show())
-        self.report_actions = ttk.Menubutton(header, text="Отчёты")
-        self.report_menu = tk.Menu(self.report_actions, tearoff=False)
-        self.report_menu.add_command(label="Открыть файл Nuclei…", command=self.pick_report)
-        self.report_menu.add_command(label="Вставить вывод Nuclei", command=self.paste_report)
-        self.report_actions.configure(menu=self.report_menu)
-        self.report_actions.grid(row=0, column=4, sticky="e", padx=(8, 0))
 
         self.tabs = ttk.Notebook(body)
         self.tabs.grid(row=1, column=0, sticky="ew")
@@ -352,27 +346,6 @@ class _Window:
             self.tabs.select(self.site)
             self._change_page()
 
-    def paste_report(self):
-        if self.running:
-            return
-        self._show_site()
-        try:
-            content = self.root.clipboard_get()
-        except (tk.TclError, UnicodeError):
-            self.history.pop("site", None)
-            self._display("", "Буфер недоступен", "Скопируй текст отчёта или открой файл.", "", ready=False)
-            return
-        self.start_check("Вывод Nuclei из буфера", "Разбираю отчёт…", self.scan_report, content,
-                         summary="Группирую записи на компьютере…")
-
-    def pick_report(self):
-        if self.running:
-            return
-        selected = filedialog.askopenfilename(parent=self.root, title="Сохранённый отчёт Nuclei",
-                                               filetypes=(("Отчёты Nuclei", "*.txt *.log *.jsonl"), ("Все файлы", "*")))
-        if selected:
-            self.open_report(Path(selected))
-
     def open_report(self, path: Path):
         if self.running:
             return
@@ -391,13 +364,12 @@ class _Window:
             self._change_page()
         self.start(path)
 
-    def scan_report(self, source):
+    def scan_report(self, path: Path):
         try:
-            data = read_report(source) if isinstance(source, Path) else summarize(source)
-            result = _report_nuclei(data)
+            result = _report_nuclei(read_report(path))
         except Exception:
             result = ("Разбор неполный", "Не удалось прочитать отчёт",
-                      "Проверь, что файл до 8 МиБ сохранён в UTF-8 или UTF-16 с меткой кодировки. Можно вставить текст.")
+                      "Проверь, что файл до 8 МиБ сохранён в UTF-8 или UTF-16 с меткой кодировки.")
         self.results.put(("done", result))
 
     def _server_form(self):
@@ -417,9 +389,9 @@ class _Window:
 
         caption = ttk.Frame(self.server, style="Panel.TFrame")
         caption.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 3))
-        title = ttk.Label(caption, text="SSH-цель", style="Panel.TLabel")
+        title = ttk.Label(caption, text="Подключение по SSH", style="Panel.TLabel")
         title.pack(side="left")
-        help_button = ttk.Button(caption, text="Termius", style="Hint.TButton", width=8)
+        help_button = ttk.Button(caption, text="Формат", style="Hint.TButton", width=8)
         help_button.pack(side="left", padx=6)
         self.ssh_tooltip = _Tooltip(help_button, _SSH_HELP, title)
         help_button.configure(command=self.ssh_tooltip.show)
@@ -562,7 +534,7 @@ class _Window:
         ssh = self.include_ssh.get()
         docker = self.include_docker.get()
         if (ssh or docker) and not self.ssh_value.get().strip():
-            self._notice("Укажи SSH-цель из Termius, например deploy@server.example.com.", error=True)
+            self._notice("Укажи пользователя и адрес сервера, например deploy@server.example.com.", error=True)
             self.ssh_target.focus_set()
             return None
         try:
@@ -573,7 +545,7 @@ class _Window:
             reason = str(error)
             widget, hint = {
                 "selection": (self.site_address, "Введи адрес сайта или выбери проверку SSH либо Docker."),
-                "ssh": (self.ssh_target, "Проверь логин, адрес и порт SSH. Формат указан в подсказке Termius."),
+                "ssh": (self.ssh_target, "Проверь пользователя, адрес и порт. Например, deploy@server.example.com:2222."),
                 "web_domain": (self.site_address, "Укажи домен HTTPS-страницы. Для SSH по IP очисти поле сайта."),
             }.get(reason, (self.site_address, "Укажи домен или HTTPS-адрес без логина, порта и параметров."))
             self._notice(hint, error=True)
@@ -614,7 +586,7 @@ class _Window:
 
     def _controls(self, busy):
         for control in (self.site_address, self.site_button, self.choose, self.again, self.remote_option, self.ssh_target,
-                        self.choose_key, self.extra_option, self.report_actions, *self.options):
+                        self.choose_key, self.extra_option, *self.options):
             control.state(["disabled" if busy else "!disabled"])
         for name, form in self.pages.items():
             if name != self.current:

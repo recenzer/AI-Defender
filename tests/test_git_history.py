@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from aidefender.git_history import scan_git_history
+from aidefender.git_history import _Git, scan_git_history
 
 _GIT = os.environ.get("AIDEFENDER_TEST_GIT")
 _FIRST = "ghp_" + "A1" * 20
@@ -103,6 +103,20 @@ class GitHistoryTests(unittest.TestCase):
         report = scan_git_history(self.root, self.executable)
         self.assertEqual(report["gaps"], [])
         self.assertEqual(len(report["findings"]), 2)
+
+    def test_partial_clone_checks_metadata_before_using_legacy_git(self):
+        self.commit("local.txt", _FIRST.encode())
+        self.git("config", "remote.origin.promisor", "true")
+
+        def legacy_git(command):
+            command.argv.remove("--no-lazy-fetch")
+            return False
+
+        with patch.object(_Git, "supports_no_lazy_fetch", legacy_git), patch.object(_Git, "objects") as objects:
+            report = scan_git_history(self.root, self.executable)
+        objects.assert_not_called()
+        self.assertEqual(report["gaps"], ["partial_history"])
+        self.assertEqual(report["findings"], [])
 
     def test_size_cap_keeps_findings_and_marks_their_coverage_incomplete(self):
         self.commit("credited.txt", _FIRST.encode())

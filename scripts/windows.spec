@@ -11,7 +11,7 @@ from aidefender.app_icon import windows_icon
 icon = Path(workpath) / "shield.ico"
 icon.write_bytes(windows_icon())
 analysis = Analysis(
-    [str(project / "scripts" / "windows_main.py")],
+    [str(project / "scripts" / "frozen_main.py")],
     pathex=[str(project)],
     datas=[(str(project / "runtime" / "*.mjs"), "aidefender/runtime")],
     excludes=["pip", "setuptools", "PyInstaller", "unittest"],
