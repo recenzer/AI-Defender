@@ -1,0 +1,46 @@
+name: Linux release archive
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.event.release.prerelease == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the published tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Prepare the Linux build environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk binutils
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/ad-venv"
+          "$RUNNER_TEMP/ad-venv/bin/python" -m pip install --only-binary=:all: --require-hashes -r scripts/linux-requirements.txt
+
+      - name: Build and verify the archive
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/ad-venv/bin/python"
+          version=$("$python" -B -m aidefender --version)
+          test "$RELEASE_TAG" = "v$version"
+          "$python" -B scripts/build_linux.py --output "$RUNNER_TEMP/ad-linux-release"
+          "$python" -B scripts/verify_linux.py "$RUNNER_TEMP/ad-linux-release/AI-Defender-$version-linux-x86_64.tar.gz"
+
+      - name: Attach the verified files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP"/ad-linux-release/* --repo "$GITHUB_REPOSITORY"

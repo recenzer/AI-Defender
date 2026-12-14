@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import threading
 from time import monotonic, sleep
@@ -140,23 +141,27 @@ class NativeDesktop(unittest.TestCase):
         self.assertFalse(self.window.progress.winfo_ismapped())
         self.assertFalse(self.window.copy.instate(["disabled"]))
 
-    def test_nuclei_clipboard_file_navigation_and_privacy(self):
+    def test_saved_report_navigation_and_privacy_without_a_header_menu(self):
         from test_nuclei_report import captured
 
         win = self.window
         self.root.geometry("600x535")
-        with patch.object(self.root, "clipboard_get", return_value=captured()) as read, \
-             patch.object(self.desktop, "check_server", side_effect=AssertionError) as remote:
+        header, = win.body.grid_slaves(row=0, column=0)
+        self.assertNotIn("TMenubutton", {widget.winfo_class() for widget in header.winfo_children()})
+        with TemporaryDirectory() as tmp, patch.object(self.root, "clipboard_get") as read, \
+                patch.object(self.desktop, "check_server", side_effect=AssertionError) as remote:
             win.tabs.select(win.site)
             self.root.update()
             read.assert_not_called()
             self.assertFalse(win.extra_option.winfo_ismapped())
             self.assertGreater(win.report.winfo_height(), 40)
-            win.report_menu.invoke(1)
+            path = Path(tmp, "private-fixture.log")
+            path.write_text(captured(), encoding="utf-8")
+            win.start_input(path)
             self.assertTrue(win.running)
             self.assertEqual(win.tabs.tab(win.project, "state"), "disabled")
             self.finish()
-            read.assert_called_once_with()
+            read.assert_not_called()
             remote.assert_not_called()
             self.assertIn("Совпадений 31", win.clipboard_text)
             self.assertIn("Разобрать 1", win.clipboard_text)
@@ -167,15 +172,12 @@ class NativeDesktop(unittest.TestCase):
             self.assertNotIn("DO-NOT-EXPORT", win.clipboard_text)
             self.assertNotIn("private-fixture", win.clipboard_text)
             self.assertNotIn("private@example", win.clipboard_text)
-            with TemporaryDirectory() as tmp:
-                path = Path(tmp, "private-fixture.log")
-                path.write_text(captured().replace("31 matches", "32 matches"), encoding="utf-8")
-                with patch.object(self.desktop.filedialog, "askopenfilename", return_value=str(path)):
-                    win.report_menu.invoke(0)
-                    self.finish()
-                self.assertIn("Разбор неполный", win.clipboard_text)
-                self.assertIn("32", win.clipboard_text)
-                self.assertNotIn("private-fixture", win.clipboard_text)
+            path.write_text(captured().replace("31 matches", "32 matches"), encoding="utf-8")
+            win.start_input(path)
+            self.finish()
+            self.assertIn("Разбор неполный", win.clipboard_text)
+            self.assertIn("32", win.clipboard_text)
+            self.assertNotIn("private-fixture", win.clipboard_text)
             win.tabs.select(win.project)
             self.root.update()
             self.assertTrue(win.extra_option.winfo_ismapped())
@@ -183,11 +185,7 @@ class NativeDesktop(unittest.TestCase):
             win.tabs.select(win.site)
             self.root.update()
             self.assertIn("Разбор неполный", win.clipboard_text)
-            with patch.object(self.root, "clipboard_get", side_effect=self.desktop.tk.TclError):
-                win.report_menu.invoke(1)
-            self.assertFalse(win.clipboard_text)
-            self.assertFalse(win.copy.winfo_ismapped())
-            read.assert_called_once_with()
+            read.assert_not_called()
 
     def test_explorer_opens_a_dropped_report_in_the_right_tab_without_scanning_it(self):
         from test_nuclei_report import captured
@@ -407,7 +405,8 @@ class NativeDesktop(unittest.TestCase):
         win.ssh_tooltip.show()
         self.root.update()
         self.assertTrue(win.ssh_tooltip.popup.winfo_viewable())
-        self.assertIn("Termius", win.ssh_tooltip.text)
+        self.assertEqual(win.ssh_tooltip.anchor.cget("text"), "Формат")
+        self.assertIn("deploy@server.example.com:2222", win.ssh_tooltip.text)
         win.ssh_tooltip.hide()
         win.site_value.set("example.test")
         win.ssh_value.set("deploy@host:2222")
@@ -434,7 +433,8 @@ class NativeDesktop(unittest.TestCase):
             finally:
                 gate.set()
             self.finish()
-            website.assert_called_once_with("https://example.test/", site=True)
+            expected_options = {} if sys.platform == "linux" else {"site": True}
+            website.assert_called_once_with("https://example.test/", **expected_options)
             self.assertEqual(calls.call_count, 2)
             self.assertIn("SSH-SNAPSHOT-ROOT-LOGIN", win.clipboard_text)
             self.assertIn("deploy@host", win.clipboard_text)

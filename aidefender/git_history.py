@@ -12,6 +12,7 @@ from threading import Event, Timer
 from time import monotonic
 
 from .fileio import is_link, read_regular
+from .process_env import system_process_env
 from .secrets import secret_matches
 
 _OID = rb"(?:[0-9a-f]{40}|[0-9a-f]{64})"
@@ -97,9 +98,9 @@ class _Git:
         self.directory = directory
         self.argv = [str(executable), "--no-replace-objects", "--no-lazy-fetch", f"--git-dir={directory}",
                      "--bare", "--no-pager"]
-        self.env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        self.env = {key: value for key, value in system_process_env().items() if not key.upper().startswith("GIT_")}
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="",
-                        GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+                        GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
 
     @contextmanager
     def process(self, *args, input_pipe=False):
@@ -131,6 +132,18 @@ class _Git:
                 timer.cancel()
                 if child.poll() is None:
                     child.kill()
+
+    def supports_no_lazy_fetch(self):
+        try:
+            with self.process("--version") as child:
+                child.stdout.read(256)
+            return True
+        except _Incomplete as error:
+            if str(error) != "git_command_failed":
+                raise
+            # Git 2.43 rejects the global flag. Only scan complete repositories in that case.
+            self.argv.remove("--no-lazy-fetch")
+            return False
 
     def config_check(self, gaps):
         path = self.directory / "config"
@@ -236,7 +249,10 @@ def scan_git_history(repository: Path, git_binary: Path):
         directory = _directory(candidate if _entry(candidate) else repository)
         _inspect_metadata(directory, deadline, gaps)
         git = _Git(git_binary.resolve(strict=True), directory, deadline)
+        can_disable_lazy_fetch = git.supports_no_lazy_fetch()
         git.config_check(gaps)
+        if not can_disable_lazy_fetch and "partial_history" in gaps:
+            raise _Incomplete("partial_history")
         objects = git.objects(gaps)
         report["reachable_objects"] = len(objects)
         if objects:

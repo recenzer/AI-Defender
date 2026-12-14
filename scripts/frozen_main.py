@@ -1,4 +1,4 @@
-"""Frozen Windows entry points, sharing one set of bundled libraries."""
+"""Frozen CLI and desktop entry points, sharing the bundled libraries."""
 
 import ctypes
 import os
