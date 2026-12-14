@@ -40,12 +40,17 @@ def scan_test(cli, scratch, env):
     assert [finding["rule"] for finding in report["findings"]] == ["CFG-PACKAGE-TLS-VERIFY-OFF"]
 
 
+def nsis(executable, switch, directory, scratch, env):
+    # Both NSIS installation-directory switches consume the unquoted command-line tail.
+    subprocess.run(f'"{executable}" /S {switch}={directory}', executable=str(executable),
+                   cwd=scratch, env=env, check=True, timeout=90)
+
+
 def windows(installer, scratch, env):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Run the installer smoke test on a disposable Windows Actions runner.")
     install = scratch / "Installed AI-Defender"
-    # NSIS consumes everything after /D= as the path.
-    command(installer, "/S", f"/D={install}", cwd=scratch, env=env)
+    nsis(installer, "/D", install, scratch, env)
     try:
         assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/AI-Defender.lnk").is_file()
         node_test(install / "tools/site/node.exe", scratch, env)
@@ -71,7 +76,7 @@ def windows(installer, scratch, env):
     finally:
         uninstaller = install / "Uninstall.exe"
         if uninstaller.is_file():
-            command(uninstaller, "/S", f"_?={install}", cwd=scratch, env=env)
+            nsis(uninstaller, "_?", install, scratch, env)
     assert not (install / "AI-Defender.exe").exists() and sentinel.is_file()
 
 
