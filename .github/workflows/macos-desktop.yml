@@ -52,7 +52,8 @@ jobs:
           test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
           python -B -c 'import tkinter; print("Tk", tkinter.TkVersion)'
           launchctl setenv AIDEFENDER_NO_UPDATE_CHECK 1
-          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK' EXIT
+          launchctl setenv AIDEFENDER_NO_CLI_SETUP 1
+          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK; launchctl unsetenv AIDEFENDER_NO_CLI_SETUP' EXIT
           python -B scripts/build.py --screenshot --output "$RUNNER_TEMP/ad-macos-release"
 
       - name: Store the verified ZIP and screenshot

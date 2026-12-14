@@ -87,7 +87,8 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_ARCH"
           test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
           launchctl setenv AIDEFENDER_NO_UPDATE_CHECK 1
-          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK' EXIT
+          launchctl setenv AIDEFENDER_NO_CLI_SETUP 1
+          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK; launchctl unsetenv AIDEFENDER_NO_CLI_SETUP' EXIT
           python -B scripts/build.py --installer --output "$RUNNER_TEMP/ad-macos"
           python -B scripts/verify_macos.py "$RUNNER_TEMP/ad-macos/"*.dmg --screenshot "$RUNNER_TEMP/ad-macos/window.png"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -53,13 +53,28 @@ def nsis(executable, switch, directory, scratch, env):
 def windows(installer, scratch, env):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Run the installer smoke test on a disposable Windows Actions runner.")
+    import winreg
+
+    def current_path():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+                return winreg.QueryValueEx(key, "Path")[0]
+        except FileNotFoundError:
+            return ""
+
     install = scratch / "Installed AI-Defender"
+    original_path = current_path()
     with verified_update(installer) as (_, staged):
         nsis(staged, "/D", install, scratch, env)
     try:
         assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/AI-Defender.lnk").is_file()
         node_test(install / "tools/site/node.exe", scratch, env)
-        scan_test([install / "aidefender-cli.exe"], scratch, env)
+        cli = install / "aidefender-cli.exe"
+        scan_test([cli], scratch, env)
+        assert current_path() == original_path
+        command(cli, "--enable-cli-path", cwd=scratch, env=env)
+        command(cli, "--enable-cli-path", cwd=scratch, env=env)
+        assert current_path().split(";").count(str(install)) == 1
         with subprocess.Popen([install / "AI-Defender.exe"], cwd=scratch, env=env) as app:
             try:
                 deadline = monotonic() + 15
@@ -90,6 +105,7 @@ def windows(installer, scratch, env):
         if uninstaller.is_file():
             nsis(uninstaller, "_?", install, scratch, env)
     assert not (install / "AI-Defender.exe").exists() and sentinel.is_file()
+    assert current_path() == original_path
 
 
 def linux(image, scratch, env):

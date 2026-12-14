@@ -12,6 +12,7 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from . import __version__, analyzer_setup, updates
 from .app_icon import shield_png
+from .cli_path import offer_unix_cli
 from .desktop_display import configure_windows_dpi, scaled_pixels
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
@@ -916,8 +917,12 @@ def main() -> None:
         Thread(target=cleanup).start()
         root.after_idle(window.updater.show_notes, __version__, args[3])
     else:
-        if args and args[0]:
+        if args == ["--setup-cli"]:
+            root.after_idle(lambda: offer_unix_cli(root, force=True))
+        elif args:
             root.after_idle(window.start_input, Path(args[0]))
+        elif sys.platform in {"linux", "darwin"}:
+            root.after_idle(offer_unix_cli, root)
         if os.environ.get("AIDEFENDER_NO_UPDATE_CHECK") != "1":
             root.after_idle(lambda: window.updater.check(automatic=True))
     root.mainloop()

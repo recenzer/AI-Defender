@@ -19,6 +19,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "AI-Defender contributors"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\AI-Defender.exe"
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -26,6 +27,13 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "AI-Defender contributors"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Russian"
+
+LangString AppComponent ${LANG_ENGLISH} "AI-Defender application"
+LangString AppComponent ${LANG_RUSSIAN} "Приложение AI-Defender"
+LangString PathComponent ${LANG_ENGLISH} "Add aidefender-cli to PATH (current user)"
+LangString PathComponent ${LANG_RUSSIAN} "Добавить aidefender-cli в PATH текущего пользователя"
+LangString PathFailed ${LANG_ENGLISH} "AI-Defender was installed, but PATH could not be updated. Run aidefender-cli.exe from the installation directory."
+LangString PathFailed ${LANG_RUSSIAN} "AI-Defender установлен, но изменить PATH не удалось. Запускай aidefender-cli.exe из папки установки."
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -41,7 +49,8 @@ Function un.onInit
   SetShellVarContext current
 FunctionEnd
 
-Section
+Section "$(AppComponent)"
+  SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "${PAYLOAD}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -56,7 +65,19 @@ Section
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender" "NoRepair" 1
 SectionEnd
 
+Section /o "$(PathComponent)"
+  nsExec::Exec '"$INSTDIR\aidefender-cli.exe" --enable-cli-path'
+  Pop $0
+  ${If} $0 != "0"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(PathFailed)" /SD IDOK
+  ${EndIf}
+SectionEnd
+
 Section "Uninstall"
+  ${If} ${FileExists} "$INSTDIR\aidefender-cli.exe"
+    nsExec::Exec '"$INSTDIR\aidefender-cli.exe" --remove-cli-path'
+    Pop $0
+  ${EndIf}
   Delete "$SMPROGRAMS\AI-Defender.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender"
   DeleteRegKey HKCU "Software\recenzer\AI-Defender"

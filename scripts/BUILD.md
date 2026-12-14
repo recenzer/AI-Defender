@@ -152,7 +152,7 @@ build first, then packages it with a hash-pinned Node.js executable and its
 license. Windows requires NSIS 3.11 (`makensis` on PATH or
 `AIDEFENDER_MAKENSIS` pointing to it). macOS uses the system `hdiutil`.
 Linux builds the AppImage with pinned AppImageKit executables. The packaging
-step needs HTTPS access and keeps downloads in temporary storage.
+step needs HTTPS access and keeps downloads in temporary storage. Windows Setup offers per-user PATH registration for the CLI. AppImage and the installed macOS application make the same offer at first interactive launch. The macOS executable accepts `--cli` when invoked from a terminal.
 
 The installers workflow tests Setup in a disposable Windows profile, mounts and
 copies the DMG before opening the app on both Mac architectures, and runs the same

@@ -28,7 +28,9 @@
 
 ## Терминал и CI
 
-**Установленная версия Windows.** В PowerShell укажи полный путь. По умолчанию это:
+При установке Windows можно отметить **Добавить aidefender-cli в PATH текущего пользователя**. На Linux и macOS приложение предложит это при первом запуске AppImage или установленного приложения. После подтверждения открой новый терминал и выполни `aidefender-cli --version`.
+
+**Windows.** Если пропустил этот шаг, запусти CLI по полному пути в PowerShell. Путь по умолчанию:
 
 ```powershell
 $cli = Join-Path $env:LOCALAPPDATA 'Programs\AI-Defender\aidefender-cli.exe'
@@ -36,9 +38,9 @@ $cli = Join-Path $env:LOCALAPPDATA 'Programs\AI-Defender\aidefender-cli.exe'
 & $cli scan 'C:\Projects\my-app' --strict
 ```
 
-Если при установке менялась папка, подставь путь к ней. Из самой папки программы можно использовать `.\aidefender-cli.exe`. Установщик не добавляет CLI в `PATH`. Запускай CLI из PowerShell или другого терминала, чтобы окно с результатом осталось открытым.
+Если при установке менялась папка, подставь путь к ней. Из самой папки программы можно использовать `.\aidefender-cli.exe`. Запускай CLI из PowerShell или другого терминала, чтобы окно с результатом осталось открытым.
 
-**Linux AppImage.** Из папки с загруженным файлом выполни:
+**Linux AppImage.** Для прямого запуска без настройки PATH выполни из папки с загруженным файлом:
 
 ```sh
 chmod +x AI-Defender-1.1.2-linux-x86_64.AppImage
@@ -47,6 +49,14 @@ chmod +x AI-Defender-1.1.2-linux-x86_64.AppImage
 
 Без FUSE поставь `--appimage-extract-and-run` перед `--cli`. В подставляемых путях укажи свою папку проекта.
 
+**macOS.** Если пропустил настройку PATH, вызови CLI напрямую из установленного приложения:
+
+```sh
+/Applications/AI-Defender.app/Contents/MacOS/AI-Defender --cli --version
+```
+
+На Linux и macOS флаг `--setup-cli` снова открывает предложение добавить команду. Если перенёс AppImage или приложение, запусти этот шаг из нового расположения.
+
 **Исходники на Windows, Linux и macOS.** Нужен Python 3.11+. Запускай из папки с исходниками AI-Defender:
 
 ```sh
@@ -54,7 +64,7 @@ python -B -m aidefender --version
 python -B -m aidefender scan "path/to/project" --extended --osv --local-analyzers --strict --format json
 ```
 
-На Linux и macOS команда Python может называться `python3`. DMG 1.1.2 содержит приложение для Finder. Для CLI на Mac используй исходники. На Windows окно из исходников открывается через [Scan Project.cmd](Scan%20Project.cmd) при наличии Tcl/Tk.
+На Linux и macOS команда Python может называться `python3`. На Windows окно из исходников открывается через [Scan Project.cmd](Scan%20Project.cmd) при наличии Tcl/Tk.
 
 - `--extended` подключает Ruff и Hadolint. `--osv` сверяет версии зависимостей с локальной базой. `--local-analyzers` подключает zizmor для GitHub Actions и Trivy для сохранённых образов. Утилиты и базы нужно подготовить заранее.
 - При `--strict` код `0` означает, что проверка завершилась без находок на заданном пороге, `1` означает, что порог достигнут, а `2` сообщает о неполной проверке или ошибке чтения. По умолчанию порог `high`. Его можно сменить через `--fail-on`.

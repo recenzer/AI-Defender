@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from time import monotonic, sleep
 import tomllib
 
@@ -73,7 +74,19 @@ def main():
         (fixture / "compose.yaml").write_text("services:\n  web:\n    privileged: true\n", encoding="utf-8")
         helper = work / "find-window"
         command("/usr/bin/swiftc", ROOT / "scripts/macos_window.swift", "-o", helper)
-        env = dict(os.environ, PATH="/usr/bin:/bin", AIDEFENDER_NO_UPDATE_CHECK="1")
+        env = dict(os.environ, PATH="/usr/bin:/bin", AIDEFENDER_NO_UPDATE_CHECK="1", AIDEFENDER_NO_CLI_SETUP="1")
+        result = command(executable, "--cli", "--version", capture_output=True, text=True, env=env)
+        assert result.stdout.strip() == version
+        from aidefender.cli_path import install_unix_cli
+
+        cli_home = work / "Terminal Home"
+        cli_home.mkdir()
+        shell_env = dict(env, HOME=str(cli_home), ZDOTDIR=str(cli_home))
+        with patch.dict(os.environ, shell_env, clear=True):
+            install_unix_cli(executable, cli_home, "zsh")
+        result = command("/bin/zsh", "-f", "-c", 'source "$HOME/.zshrc"; aidefender-cli --version',
+                         capture_output=True, text=True, env=shell_env)
+        assert result.stdout.strip() == version
         command("/usr/bin/open", "-n", bundle, "--args", fixture, env=env)
         pid = None
         try:

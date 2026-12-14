@@ -20,7 +20,19 @@ def main():
             import certifi
 
             os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-    if Path(sys.executable).stem.casefold() == "aidefender-cli":
+    console = Path(sys.executable).stem.casefold() == "aidefender-cli"
+    if sys.platform == "win32" and console and sys.argv[1:] in (["--enable-cli-path"], ["--remove-cli-path"]):
+        from aidefender.cli_path import configure_windows_cli_path
+
+        try:
+            configure_windows_cli_path(str(Path(sys.executable).parent), remove=sys.argv[1] == "--remove-cli-path")
+        except (OSError, ValueError):
+            return 1
+        return 0
+    mac_cli = sys.platform == "darwin" and sys.argv[1:2] == ["--cli"]
+    if mac_cli:
+        del sys.argv[1]
+    if console or mac_cli:
         from aidefender.cli import main as run
     else:
         from aidefender.desktop import main as run

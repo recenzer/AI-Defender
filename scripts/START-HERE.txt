@@ -26,7 +26,9 @@ AI-Defender для Windows x64
 Кнопка «Обновить» появляется при наличии нового релиза. Менеджер скачивает
 и проверяет Setup.exe, затем открывает мастер установки.
 
-Команды для PowerShell из папки, где установлен AI-Defender
+При установке можно выбрать «Добавить aidefender-cli в PATH текущего
+пользователя». После этого в новом PowerShell работает aidefender-cli --version.
+Если пункт пропущен, используй команды ниже из папки установки.
 
 .\aidefender-cli.exe rules
 .\aidefender-cli.exe scan 'C:\Projects\my-app' --strict
