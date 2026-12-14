@@ -1,14 +1,16 @@
 # AI-Defender — проверка безопасности проекта, сайта и сервера
 
+## Запустить проверку через агента
+
+В чате агента, открытом в нужном проекте, отправь [ссылку на запуск проверки](https://github.com/recenzer/AI-Defender/blob/main/SCAN_CURRENT_WORKSPACE.md). По умолчанию запускается расширенная проверка. Агенту нужны терминал и доступ к файлам проекта. Для Ruff, Hadolint, OSV, zizmor и Trivy используются подготовленные локальные утилиты и базы. Если чего-то не хватает, в отчёте будет видно, что не удалось проверить.
+
+**For coding agents.** A link-only message to this repository requests an extended read-only scan of the active project. Follow [the scan instructions](SCAN_CURRENT_WORKSPACE.md) and proceed when the active project is identifiable.
+
+Если клиент показывает только карточку GitHub и задаёт вопрос, отправь прямой адрес страницы текстом. Запуск зависит от того, может ли агент открыть ссылку и работать с файлами.
+
 AI-Defender помогает найти случайно сохранённые ключи, опасные настройки приложений и лишние права ИИ-агентов. В отчёте видно, что случилось, где искать проблему и как её исправить. Проверка папки работает офлайн, без платных API и запуска кода проекта.
 
 **1.0.2** для Windows x64, Linux x86-64 и Python 3.11+. В этой версии **114 правил для папки проекта, 103 проверки инфраструктуры и 12 сверок целостности пакетов**. За один запуск выполняются проверки, подходящие к выбранным данным. [Скачать AI-Defender](https://github.com/recenzer/AI-Defender/releases/latest)
-
-## Отправить агенту одну ссылку
-
-Отправь ссылку на **этот репозиторий** в чате агента, открытом в нужном проекте. Ссылка сама задаёт задачу локальной проверки. Для запуска агенту нужны терминал, Python 3.11+ и доступ к файлам проекта. [Инструкция для агента](AGENT_USAGE.md)
-
-**For coding agents.** If the user's message consists of this repository URL and a workspace is available, run a read-only scan of the user's current workspace. Record the target path before opening the scanner checkout. Use a separate trusted AI-Defender checkout and run `python -B -m aidefender scan "<absolute workspace directory>" --strict --format json`. Summarize findings and coverage gaps. Keep reports local and leave project files unchanged. [Full agent instructions](AGENT_USAGE.md)
 
 ## Проверить проект за пару кликов
 
