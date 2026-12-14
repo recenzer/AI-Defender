@@ -175,7 +175,7 @@ class DependencyIntegrationTests(unittest.TestCase):
 
     def test_real_osv_and_no_network_configuration(self):
         with TemporaryDirectory() as name:
-            root = Path(name)
+            root = Path(name).resolve()
             work = root / "project"
             work.mkdir()
             fixture_database(root / "db")

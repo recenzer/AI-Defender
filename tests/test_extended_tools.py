@@ -36,7 +36,7 @@ PROJECT_ENGINES = _have_project_engines()
 
 class Boundaries(unittest.TestCase):
     def test_inventory_and_supplemental_rules_are_separate(self):
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"AIDEFENDER_TOOLS_DIR": tmp}):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"AIDEFENDER_TOOLS_DIR": str(Path(tmp).resolve())}):
             code, out, err = invoke("tools", "--format", "json")
             self.assertEqual((code, err), (2, ""))
             report = json.loads(out)
@@ -67,7 +67,7 @@ class Boundaries(unittest.TestCase):
             run.assert_not_called()
 
     def test_missing_and_modified_files_are_rejected_before_use(self):
-        with TemporaryDirectory() as folder, patch.dict(os.environ, {"AIDEFENDER_TOOLS_DIR": folder}):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"AIDEFENDER_TOOLS_DIR": str(Path(folder).resolve())}):
             csp = TOOLS["csp"]
             with self.assertRaisesRegex(ToolError, "missing"):
                 verified_tool("csp")
