@@ -64,7 +64,7 @@ jobs:
       matrix:
         include:
           - distro: Debian 12
-            image: debian:12-slim
+            image: python:3.12-slim-bookworm
             packages: apt
           - distro: Debian 13
             image: debian:13-slim
