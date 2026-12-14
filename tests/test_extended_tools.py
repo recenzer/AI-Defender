@@ -22,8 +22,16 @@ from aidefender.tool_runner import ProjectTools
 from release_fixtures import invoke
 
 
-PROJECT_ENGINES = sys.platform == "win32" and all(
-    (tools_dir() / TOOLS[key].filename).exists() for key in ("ruff", "hadolint"))
+def _have_project_engines():
+    try:
+        for key in ("ruff", "hadolint"):
+            verified_tool(key)
+    except ToolError:
+        return False
+    return True
+
+
+PROJECT_ENGINES = _have_project_engines()
 
 
 class Boundaries(unittest.TestCase):
@@ -132,7 +140,7 @@ class Boundaries(unittest.TestCase):
             self.assertEqual([tool.reason for tool in report.tools], ["no_files", "no_files"])
 
 
-@unittest.skipUnless(PROJECT_ENGINES, "prepare reviewed Windows tools to run local integration tests")
+@unittest.skipUnless(PROJECT_ENGINES, "prepare reviewed native tools to run local integration tests")
 class InstalledEngines(unittest.TestCase):
     def test_real_tools_all_selected_ids_match_and_clear_after_edits(self):
         py = b'''import os, requests, jinja2

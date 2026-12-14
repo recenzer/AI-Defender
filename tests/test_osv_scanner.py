@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from aidefender import osv_scanner
 from aidefender.cli import main
 from aidefender.scan import scan_project
-from aidefender.tool_files import OSV_FILE, tools_dir
+from aidefender.tool_files import ToolError, verified_tool
 from aidefender.reports import _report
 from aidefender import ubuntu_osv
 
@@ -131,8 +131,15 @@ class DependencyUnitTests(unittest.TestCase):
                 query.assert_not_called()
 
 
-@unittest.skipUnless((tools_dir() / "osv" / OSV_FILE.filename).is_file(),
-                     "the prepared pinned Windows OSV binary is required")
+def _have_osv():
+    try:
+        verified_tool("osv")
+    except ToolError:
+        return False
+    return True
+
+
+@unittest.skipUnless(_have_osv(), "the prepared pinned OSV binary is required")
 class DependencyIntegrationTests(unittest.TestCase):
     def test_real_osv_and_no_network_configuration(self):
         with TemporaryDirectory() as name:

@@ -1,11 +1,14 @@
 """Locate only the reviewed optional tool versions outside the directory being scanned."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import os
+import platform
 from pathlib import Path
 import stat
 import sys
+import tarfile
+import zipfile
 
 from .fileio import is_link
 from .scan_control import checkpoint, current_cancel
@@ -66,10 +69,26 @@ def tools_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "build" / "tools"
 
 
-def verified_tool(key: str) -> Path:
+def platform_tool(key: str) -> ToolFile:
     tool = {**TOOLS, **SITE_FILES, **LOCAL_FILES, "osv": OSV_FILE}[key]
+    if sys.platform == "darwin":
+        from .macos_tools import ASSETS, MAC_NAMES
+
+        arch = platform.machine().lower()
+        asset = ASSETS.get((arch, key))
+        macos_major = platform.mac_ver()[0].partition(".")[0]
+        minimum = 13 if key == "osv" else 15 if key == "hadolint" else 0
+        if asset is not None:
+            if macos_major.isdecimal() and int(macos_major) < minimum:
+                raise ToolError("platform")
+            return replace(tool, filename=MAC_NAMES[key], size=asset.binary_size or 0, sha256=asset.binary_sha256 or "")
     if tool.filename.endswith(".exe") and sys.platform != "win32":
         raise ToolError("platform")
+    return tool
+
+
+def verified_tool(key: str) -> Path:
+    tool = platform_tool(key)
     base = tools_dir()
     if key == "osv" or key in LOCAL_FILES:
         base /= key
@@ -83,26 +102,42 @@ def verified_tool(key: str) -> Path:
         if any(is_link(parent.lstat()) for parent in path.parents):
             raise ToolError("untrusted")
         info = path.lstat()
-        if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size != tool.size:
+        size, expected_digest = tool.size, tool.sha256
+        if not size:
+            from .macos_archive import archive_binary
+            from .macos_tools import ASSETS
+
+            asset = ASSETS[platform.machine().lower(), key]
+            archive = tools_dir() / ".macos-assets" / asset.url.rsplit("/", 1)[1]
+            if any(is_link(parent.lstat()) for parent in archive.parents):
+                raise ToolError("untrusted")
+            with archive_binary(archive, asset) as (source, size):
+                expected_digest = _digest(source)
+        if (is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size != size
+                or (sys.platform == "darwin" and key in {"ruff", "hadolint", "osv", "zizmor", "trivy"}
+                    and not os.access(path, os.X_OK))):
             raise ToolError("untrusted")
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
                 raise ToolError("untrusted")
-            if current_cancel.get() is None:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            else:
-                hasher = hashlib.sha256()
-                while block := stream.read(1024 * 1024):
-                    checkpoint()
-                    hasher.update(block)
-                digest = hasher.hexdigest()
-        if digest != tool.sha256 or not os.path.samestat(info, path.lstat()):
+            digest = _digest(stream)
+        if digest != expected_digest or not os.path.samestat(info, path.lstat()):
             raise ToolError("untrusted")
     except FileNotFoundError:
         raise ToolError("missing") from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile):
         raise ToolError("untrusted") from None
     return path
+
+
+def _digest(stream):
+    if current_cancel.get() is None:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+    result = hashlib.sha256()
+    while block := stream.read(1024 * 1024):
+        checkpoint()
+        result.update(block)
+    return result.hexdigest()
 
 
 def local_analyzers_prepared():

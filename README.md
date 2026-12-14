@@ -31,6 +31,18 @@ AI-Defender помогает найти случайно сохранённые 
 
 В Python-установке кнопка открывает страницу релиза, где можно скачать новый wheel. Чтобы отключить проверку при запуске, задай `AIDEFENDER_NO_UPDATE_CHECK=1`. При проверке версии в GitHub отправляется только обычный запрос с версией приложения. Проекты, отчёты и данные подключения остаются на компьютере.
 
+### macOS из исходников
+
+Для расширенного скана проекта на Apple Silicon или Intel используй Python 3.11+ и команды из отдельной копии AI-Defender:
+
+```bash
+python3 -B scripts/prepare_macos_tools.py --download
+python3 -B scripts/prepare_osv.py --refresh-databases --ecosystem Packagist
+python3 -B -m aidefender scan "/absolute/path/to/project" --extended --osv --local-analyzers --strict
+```
+
+Первая команда скачивает закреплённые версии Ruff, Hadolint, OSV-Scanner, zizmor и Trivy и проверяет хеши. Вторая готовит локальную базу для Composer. Для других стеков укажи их экосистемы. Перед проверкой образов Trivy нужна подготовленная база в `build/tools/trivy/cache`. Для OSV-Scanner нужна macOS 13 или новее. Текущая сборка Hadolint требует macOS 15. На более ранних версиях можно подготовить совместимые инструменты по отдельности, повторив `--tool` для каждого. Сам скан не скачивает утилиты и базы.
+
 ### Linux и WSL2
 
 Linux-архив рассчитан на Ubuntu 24.04 x86-64, в том числе в WSL2. Распакуй его в домашнюю папку Linux. Запускай `./AI-Defender` для окна или `./aidefender-cli` для терминала. Для окна в WSL2 нужна WSLg.
