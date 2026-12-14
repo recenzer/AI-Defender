@@ -85,7 +85,7 @@ jobs:
           from aidefender.macos_setup import install
           install(lambda name: print(name, flush=True))
           PY
-          export AIDEFENDER_TOOLS_DIR="$(python -B - <<'PY'
+          AIDEFENDER_TOOLS_DIR="$(python -B - <<'PY'
           from aidefender.tool_files import macos_managed_tools_dir, verified_tool
           from aidefender.macos_tools import MAC_NAMES
           from aidefender.macos_setup import _complete
@@ -98,5 +98,6 @@ jobs:
           print(directory)
           PY
           )"
+          export AIDEFENDER_TOOLS_DIR
           /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
             python -B -m unittest -v test_osv_scanner.DependencyIntegrationTests.test_composer_lock_with_extended_offline_cli
