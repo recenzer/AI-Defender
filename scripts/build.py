@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--use-current-env", action="store_true", help="use an environment with the pinned build tools already installed")
     parser.add_argument("--wheelhouse", type=Path, help="install the pinned tools offline from this directory")
     parser.add_argument("--tk-license", type=Path, help="Linux Tcl/Tk license path when Tk is not in the system location")
+    parser.add_argument("--installer", action="store_true", help="also create Setup.exe, a DMG or an AppImage")
     parser.add_argument("--screenshot", action="store_true", help="capture the verified macOS window")
     args = parser.parse_args()
     target = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
@@ -65,6 +66,8 @@ def main():
             tk = ["--tk-license", args.tk_license.resolve(strict=True)] if args.tk_license else []
             run(python, ROOT / "scripts/build_linux.py", "--output", artifacts, *tk)
             run(python, ROOT / "scripts/verify_linux.py", artifacts / f"AI-Defender-{version}-linux-x86_64.tar.gz")
+        if args.installer:
+            run(python, ROOT / "scripts/package_installers.py", artifacts)
         if git("rev-parse", "HEAD") != revision or git("status", "--porcelain", "--untracked-files=no"):
             raise SystemExit("The checkout changed during verification. Build again from a stable revision.")
         if output is None:

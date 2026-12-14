@@ -1,4 +1,4 @@
-"""Verify the ZIP, then open the unpacked app via macOS Launch Services."""
+"""Verify the ZIP or disk image and open the unpacked app via macOS Launch Services."""
 import argparse
 from hashlib import file_digest
 import os
@@ -35,7 +35,25 @@ def main():
 
     with TemporaryDirectory(prefix="ad-macos-verify-") as temporary:
         work = Path(temporary)
-        command("/usr/bin/ditto", "-x", "-k", archive, work)
+        if archive.suffix == ".dmg":
+            mount = work / "mounted"
+            mount.mkdir()
+            command("/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, archive)
+            try:
+                assert (mount / "Applications").readlink() == Path("/Applications")
+                command("/usr/bin/ditto", mount / "AI-Defender.app", work / "AI-Defender.app")
+                (work / "REVISION.txt").write_bytes((mount / "REVISION.txt").read_bytes())
+            finally:
+                command("/usr/bin/hdiutil", "detach", mount)
+            node = work / "AI-Defender.app" / "Contents" / "Resources" / "site" / "node"
+            sys.path.insert(0, str(ROOT))
+            from aidefender.tool_files import platform_tool
+            spec = platform_tool("node")
+            with node.open("rb") as stream:
+                assert file_digest(stream, "sha256").hexdigest() == spec.sha256
+            assert command(node, "--version", capture_output=True, text=True).stdout.strip() == f"v{spec.version}"
+        else:
+            command("/usr/bin/ditto", "-x", "-k", archive, work)
         if (work / "REVISION.txt").read_text(encoding="ascii").strip() != git("rev-parse", "HEAD"):
             raise SystemExit("Archive revision differs from the checkout.")
         bundle = work / "AI-Defender.app"
@@ -66,7 +84,7 @@ def main():
                 sleep(.25)
             else:
                 raise SystemExit("No visible window from the app started through Launch Services.")
-            print(f"Native {architecture} app opened a visible window from the extracted ZIP.", flush=True)
+            print(f"Native {architecture} app opened a visible window from {archive.name}.", flush=True)
             if args.screenshot:
                 sleep(1.5)
                 command("/usr/sbin/screencapture", "-x", "-l", window_id, args.screenshot)

@@ -195,8 +195,10 @@ def _server_label(target: ServerTarget):
 def _site_issue(issue):
     return {
         "web_unavailable": "Укажи конечный HTTPS-адрес, который открывает публичную HTML-страницу с кодом 200.",
-        "site_runtime_missing": "Файл Node.js отсутствует. Проверь папку tools рядом с программой.",
-        "site_runtime_untrusted": "Файл Node.js не прошёл проверку целостности. Подготовь комплект tools/site заново.",
+        "site_runtime_missing": "Не найден Node.js для проверки сайта. Используй установщик AI-Defender для своей системы "
+                                "или проверь комплект tools/site.",
+        "site_runtime_untrusted": "Файл Node.js не совпадает с проверенной версией 24.19.0. "
+                                  "Проверь системную установку или комплект tools/site.",
         "site_runtime_platform": "Для проверки сайта нужна сборка Windows x64.",
     }.get(issue, _SERVER_ISSUES.get(issue, _SERVER_ISSUES["invalid_snapshot"]))
 

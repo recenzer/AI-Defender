@@ -29,7 +29,7 @@ from .osv_scanner import analyze_packages
 from .process_env import system_process_env
 from .site_tools import analyze_response
 from .ssh_snapshot import check_ssh_snapshot
-from .tool_files import ToolError, verified_tool
+from .tool_files import ToolError, verified_system_site_node, verified_tool
 from .tool_rules import ToolRun
 
 
@@ -262,7 +262,12 @@ def _inspect_web(url: str | None, *, extended=False, site=False) -> Check:
         try:
             node = str(verified_tool("node"))
         except ToolError as error:
-            return Check(issue="site_runtime_" + str(error))
+            if sys.platform != "win32" or str(error) != "missing":
+                return Check(issue="site_runtime_" + str(error))
+            try:
+                node = str(verified_system_site_node())
+            except ToolError as system_error:
+                return Check(issue="site_runtime_" + str(system_error))
     else:
         node = _tool("node")
     if node is None or not _RUNTIME.is_file():
@@ -294,11 +299,15 @@ def _inspect_web(url: str | None, *, extended=False, site=False) -> Check:
     return Check(tuple(check_http_snapshot(snapshot)))
 
 
+def _uses_site_runtime():
+    return sys.platform != "linux" or bool(os.environ.get("APPIMAGE"))
+
+
 def check_site(address: str) -> Check:
     """Check only the supplied public HTTPS page and analyze the captured response locally."""
     url = selected_target(address, "", web=True, ssh=False, docker=False).web
     try:
-        return _inspect_web(url, site=sys.platform != "linux")
+        return _inspect_web(url, site=_uses_site_runtime())
     except _CaptureError as error:
         return Check(issue=str(error))
     except (OSError, ValueError, RecursionError):
@@ -475,7 +484,7 @@ def check_server(target: ServerTarget, *, progress: Callable[[str, Check], None]
         tasks = {}
         options = {"extended": True} if target.extended else {}
         if target.include_web:
-            website_options = {"site": True} if target.site_tools and sys.platform != "linux" else options
+            website_options = {"site": True} if target.site_tools and _uses_site_runtime() else options
             tasks[executor.submit(_inspect_web, target.web, **website_options)] = "web"
         remote_options = {**options, "cve": True} if target.check_cve else options
         if target.include_ssh:

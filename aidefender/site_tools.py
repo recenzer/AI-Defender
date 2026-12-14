@@ -1,6 +1,7 @@
 """Run selected, local-only checks on a single, previously validated header capture."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
@@ -195,4 +196,7 @@ def analyze_response(snapshot, transport, node, *, now=None):
         for extra, run in (nuclei.result(), mdn.result(), _transport(transport, time() if now is None else now)):
             findings.extend(extra)
             runs.append(run)
+    # A standard build can inspect the response without the optional site analyzer pack.
+    runs = [replace(run, status="skipped", reason="site_tool_optional")
+            if run.name in {"csp", "mdn", "nuclei"} and run.reason in {"missing", "platform"} else run for run in runs]
     return list(dict.fromkeys(findings)), tuple(runs)

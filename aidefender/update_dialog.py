@@ -130,7 +130,7 @@ class UpdateManager:
     def _offer(self):
         release = self.release
         self.status.configure(text=f"Доступна версия {release.version}")
-        if getattr(sys, "frozen", False) and release.filename:
+        if getattr(sys, "frozen", False) and release.filename and not os.environ.get("APPIMAGE"):
             self.options.pack(anchor="w")
             self.action.configure(text="Установить", command=self._install, state="normal")
         else:

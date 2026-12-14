@@ -144,3 +144,18 @@ Copy-Item -LiteralPath scripts\PREVIEW.txt -Destination dist\extended-preview\AI
 Keep the tools and caches outside project-controlled paths. Use a fresh cache for refresh, then replace the bundle's `tools\trivy\cache\db` with the verified `cache\db` while the application is closed. Source CLI users opt in with `scan --local-analyzers`. The desktop and the bundled CLI auto-enable the analyzers when prepared. Trivy uses local archive input, offline scanning and an in-memory analysis cache. The Java lookup DB is separate and is not included in this preview. [Air-gap options](https://trivy.dev/docs/latest/guide/advanced/air-gap/)
 
 To run the native tests, set `AIDEFENDER_TOOLS_DIR` to the prepared `tools` directory and `AIDEFENDER_TEST_LOCAL_ANALYZERS=1`. Then run `python -B -X utf8 -m unittest discover -s tests -p test_local_analyzers.py -v`.
+
+## Build a native installer
+
+Add `--installer` to `scripts/build.py` on the target OS. It verifies the portable
+build first, then packages it with a hash-pinned Node.js executable and its
+license. Windows requires NSIS 3.11 (`makensis` on PATH or
+`AIDEFENDER_MAKENSIS` pointing to it). macOS uses the system `hdiutil`.
+Linux builds the AppImage with pinned AppImageKit executables. The packaging
+step needs HTTPS access and keeps downloads in temporary storage.
+
+The installers workflow tests Setup in a disposable Windows profile, mounts and
+copies the DMG before opening the app on both Mac architectures, and runs the same
+AppImage in Debian, Ubuntu, Fedora and Arch containers without system Node.
+AppImage uses the release page for updates. The macOS app and Windows setup
+require standard platform trust confirmation when applicable.

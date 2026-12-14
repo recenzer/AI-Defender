@@ -2,11 +2,12 @@
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import time
 import unittest
 from unittest.mock import patch
 
-from aidefender import server_check
+from aidefender import server_check, tool_files
 from aidefender.reports import _report_site
 from aidefender.site_tools import _nuclei_inputs, _transport
 from aidefender.tool_files import SITE_FILES, tools_dir
@@ -20,11 +21,36 @@ class WebsiteCapture(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     server_check.check_site(url)
             with patch.object(server_check.sys, "platform", "win32"), \
-                    patch.object(server_check, "verified_tool", side_effect=server_check.ToolError("missing")):
+                    patch.object(server_check, "verified_tool", side_effect=server_check.ToolError("missing")), \
+                    patch.object(server_check, "verified_system_site_node", side_effect=server_check.ToolError("missing")):
                 self.assertEqual(server_check.check_site("example.test").issue, "site_runtime_missing")
             with patch.object(server_check.sys, "platform", "linux"), patch.object(server_check, "_tool", return_value=None):
                 self.assertEqual(server_check.check_site("example.test").issue, "web_runner")
             run.assert_not_called()
+
+    def test_windows_uses_verified_system_node_when_only_the_standard_build_is_installed(self):
+        page = html(FIXED_POLICY)
+        response = {"capture": page, "transport": {"protocol": "TLSv1.3", "expires": int(time()) + 5000000}}
+        with TemporaryDirectory() as temp, \
+                patch.object(server_check.sys, "platform", "win32"), \
+                patch.dict(tool_files.os.environ, {"AIDEFENDER_TOOLS_DIR": temp}), \
+                patch.object(server_check, "verified_system_site_node", return_value=Path(temp) / "node.exe") as system, \
+                patch.object(server_check, "_run", return_value=(0, json.dumps(response).encode(), b"")) as run:
+            check = server_check.check_site("example.test")
+        system.assert_called_once_with()
+        self.assertEqual(run.call_args.args[0][2], "read-site")
+        self.assertFalse(check.incomplete, check)
+        self.assertEqual({tool.name: tool.status for tool in check.tools if tool.name in {"mdn", "nuclei", "csp"}},
+                         {"mdn": "skipped", "nuclei": "skipped", "csp": "skipped"})
+        self.assertIn("HTTPS-ответов 1", _report_site(check)[1])
+
+    def test_windows_does_not_fall_back_to_system_node_if_bundled_node_is_corrupt(self):
+        with patch.object(server_check.sys, "platform", "win32"), \
+                patch.object(server_check, "verified_tool", side_effect=server_check.ToolError("untrusted")), \
+                patch.object(server_check, "verified_system_site_node") as system, patch.object(server_check, "_run") as run:
+            self.assertEqual(server_check.check_site("example.test").issue, "site_runtime_untrusted")
+        system.assert_not_called()
+        run.assert_not_called()
 
     def test_matchers_receive_only_selected_values(self):
         fields = _nuclei_inputs([
@@ -34,6 +60,18 @@ class WebsiteCapture(unittest.TestCase):
         ])
         self.assertEqual(fields, [["permissions-policy", "camera=(), geolocation=()"],
                                   ["content-security-policy-report-only", "present"]])
+
+    def test_linux_appimage_uses_bundled_node_and_captures_tls(self):
+        page = html(FIXED_POLICY)
+        response = {"capture": page, "transport": {"protocol": "TLSv1.3", "expires": int(time()) + 5000000}}
+        with patch.object(server_check.sys, "platform", "linux"), \
+                patch.dict(tool_files.os.environ, {"APPIMAGE": "/tmp/fixture.AppImage"}), \
+                patch.object(server_check, "verified_tool", return_value=Path("/fixture/node")) as bundled, \
+                patch.object(server_check, "_run", return_value=(0, json.dumps(response).encode(), b"")) as run:
+            check = server_check.check_site("example.test")
+        bundled.assert_called_once_with("node")
+        self.assertEqual(run.call_args.args[0][2], "read-site")
+        self.assertIn("connection", {tool.name for tool in check.tools})
 
     def test_linux_uses_system_node_with_the_basic_capture(self):
         response = json.dumps(html(FIXED_POLICY)).encode()

@@ -1,0 +1,108 @@
+"""Smoke-test the installed Windows payload or the Linux AppImage on a test runner."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+
+from package_installers import check_sidecar, digest, ROOT
+from verify_linux import check_desktop
+
+sys.path.insert(0, str(ROOT))
+from aidefender import __version__
+from aidefender.tool_files import platform_tool
+
+
+def command(*args, cwd, env, code=0):
+    result = subprocess.run([str(x) for x in args], cwd=cwd, env=env, capture_output=True, text=True,
+                            timeout=90)
+    if result.returncode != code:
+        raise RuntimeError(result.stdout + result.stderr)
+    return result.stdout.strip()
+
+
+def node_test(binary, scratch, env):
+    spec = platform_tool("node")
+    assert binary.stat().st_size == spec.size and digest(binary) == spec.sha256
+    assert command(binary, "--version", cwd=scratch, env=env) == "v" + spec.version
+
+
+def scan_test(cli, scratch, env):
+    assert command(*cli, "--version", cwd=scratch, env=env) == __version__
+    fixture = scratch / "Fixture project"
+    fixture.mkdir()
+    config = fixture / ".npmrc"
+    config.write_text("strict-ssl=false\n", encoding="ascii")
+    report = json.loads(command(*cli, "scan", fixture, "--strict", "--format", "json", cwd=scratch, env=env, code=1))
+    assert [finding["rule"] for finding in report["findings"]] == ["CFG-PACKAGE-TLS-VERIFY-OFF"]
+
+
+def nsis(executable, switch, directory, scratch, env):
+    # Both NSIS installation-directory switches consume the unquoted command-line tail.
+    subprocess.run(f'"{executable}" /S {switch}={directory}', executable=str(executable),
+                   cwd=scratch, env=env, check=True, timeout=90)
+
+
+def windows(installer, scratch, env):
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError("Run the installer smoke test on a disposable Windows Actions runner.")
+    install = scratch / "Installed AI-Defender"
+    nsis(installer, "/D", install, scratch, env)
+    try:
+        assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/AI-Defender.lnk").is_file()
+        node_test(install / "tools/site/node.exe", scratch, env)
+        scan_test([install / "aidefender-cli.exe"], scratch, env)
+        with subprocess.Popen([install / "AI-Defender.exe"], cwd=scratch, env=env) as app:
+            try:
+                deadline = monotonic() + 15
+                while monotonic() < deadline and app.poll() is None:
+                    handle = command("powershell.exe", "-NoProfile", "-Command",
+                                     f"(Get-Process -Id {app.pid}).MainWindowHandle", cwd=scratch, env=env)
+                    if int(handle):
+                        break
+                    sleep(.25)
+                else:
+                    raise RuntimeError("No visible window after Windows installation")
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+                    app.wait(timeout=10)
+        # Verify the uninstaller preserves optional caches or other user-owned files.
+        sentinel = install / "tools" / "user-data"
+        sentinel.write_text("fixture", encoding="ascii")
+    finally:
+        uninstaller = install / "Uninstall.exe"
+        if uninstaller.is_file():
+            nsis(uninstaller, "_?", install, scratch, env)
+    assert not (install / "AI-Defender.exe").exists() and sentinel.is_file()
+
+
+def linux(image, scratch, env):
+    image.chmod(0o755)
+    scan_test([image, "--appimage-extract-and-run", "--cli"], scratch, env)
+    command(image, "--appimage-extract", cwd=scratch, env=env)
+    node_test(scratch / "squashfs-root/usr/lib/AI-Defender/tools/site/node", scratch, env)
+    check_desktop(image, scratch, dict(env, APPIMAGE_EXTRACT_AND_RUN="1"), __version__)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("installer", type=Path)
+    args = parser.parse_args()
+    installer = args.installer.resolve(strict=True)
+    check_sidecar(installer)
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("PYTHON", "AIDEFENDER", "NODE_"))}
+    env["AIDEFENDER_NO_UPDATE_CHECK"] = "1"
+    if sys.platform == "linux":
+        env["PATH"] = "/usr/bin:/bin"
+    with TemporaryDirectory(prefix="ad-verify-installer-") as temp:
+        {"win32": windows, "linux": linux}[sys.platform](installer, Path(temp), env)
+    print(f"Verified installer, bundled Node and project scan for {installer.name}.")
+
+
+if __name__ == "__main__":
+    main()

@@ -127,7 +127,8 @@ def verify(root, scratch):
                    "from aidefender.server_check import _RUNTIME; import aidefender.desktop; print(_RUNTIME)"],
                   scratch, env=clean)
     script = Path(runtime.stdout.strip())
-    require(script.resolve().is_relative_to(venv), "Collector is not installed inside the isolated environment.")
+    require(script.resolve(strict=True).is_relative_to(venv.resolve(strict=True)),
+            "Collector is not installed inside the isolated environment.")
     check_runtime(node, script, scratch, clean)
     installed = python.with_name("aidefender.exe")
     require(python.with_name("aidefender-desktop.exe").is_file(), "Missing wheel GUI launcher.")
