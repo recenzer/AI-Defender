@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
@@ -55,7 +56,10 @@ def main():
         for filename in ("LICENSE", "NOTICE"):
             shutil.copyfile(checkout / filename, bundle / filename)
         shutil.copyfile(checkout / "scripts/START-HERE-LINUX.txt", bundle / "START-HERE.txt")
-        shutil.copyfile("/usr/share/doc/python3.12/copyright", bundle / "LICENSE-Python.txt")
+        python_license = Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"
+        if not python_license.is_file():
+            python_license = Path("/usr/share/doc/python3.12/copyright")
+        shutil.copyfile(python_license, bundle / "LICENSE-Python.txt")
         shutil.copyfile("/usr/share/doc/libtcl8.6/copyright", bundle / "LICENSE-Tcl.txt")
         shutil.copyfile(args.tk_license, bundle / "LICENSE-Tk.txt")
         (bundle / "REVISION.txt").write_text(f"{revision}\n", encoding="ascii")
