@@ -67,7 +67,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -178,7 +178,10 @@ jobs:
               case "$PACKAGES" in
                 apt) apt-get update; apt-get install -y --no-install-recommends python3 xvfb xauth xdotool fonts-dejavu-core ;;
                 dnf) dnf install -y python3 xorg-x11-server-Xvfb xorg-x11-xauth xdotool dejavu-sans-fonts ;;
-                pacman) pacman -Syu --noconfirm --needed python xorg-server-xvfb xorg-xauth xdotool ttf-dejavu ;;
+                pacman)
+                  printf "Server = https://mirrors.edge.kernel.org/archlinux/\$repo/os/\$arch\n" >> /etc/pacman.d/mirrorlist
+                  pacman -Syu --noconfirm --needed python xorg-server-xvfb xorg-xauth xdotool ttf-dejavu
+                  ;;
               esac
               cp /release/*.AppImage* /tmp/
               xvfb-run -a python3 -B -X utf8 scripts/verify_installer.py /tmp/*.AppImage

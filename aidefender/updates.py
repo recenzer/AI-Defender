@@ -1,4 +1,4 @@
-"""Discover stable desktop releases and stage verified portable updates."""
+"""Discover stable desktop releases and stage verified updates."""
 from dataclasses import dataclass
 import ctypes
 import hashlib
@@ -32,6 +32,14 @@ _TIMEOUT = 10
 _GITHUB_DOWNLOAD_HOSTS = {
     "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
 }
+_WINDOWS_SETUP = "windows-x64-Setup.exe"
+_LINUX_APPIMAGE = "linux-x86_64.AppImage"
+_NATIVE_FORMATS = {
+    ("win32", "x86_64"): _WINDOWS_SETUP,
+    ("linux", "x86_64"): _LINUX_APPIMAGE,
+    ("darwin", "arm64"): "macos-arm64.dmg",
+    ("darwin", "x86_64"): "macos-x86_64.dmg",
+}
 _FORMATS = {"win32": ("windows-x64.zip", ".exe"), "linux": ("linux-x86_64.tar.gz", "")}
 
 
@@ -46,6 +54,10 @@ class Release:
     digest: str = ""
     size: int = 0
     notes: str = ""
+
+    @property
+    def native_installer(self) -> bool:
+        return self.filename in {f"AI-Defender-{self.version}-{suffix}" for suffix in _NATIVE_FORMATS.values()}
 
     @property
     def page(self) -> str:
@@ -84,6 +96,11 @@ def _package_format():
     return "", ""
 
 
+def _native_format():
+    arch = platform.machine().lower().replace("amd64", "x86_64")
+    return _NATIVE_FORMATS.get((sys.platform, arch), "")
+
+
 def latest_release(installed=__version__) -> Release | None:
     with _open(_API, {"api.github.com"}, "application/vnd.github+json") as response:
         payload = response.read(1024**2 + 1)
@@ -102,12 +119,15 @@ def latest_release(installed=__version__) -> Release | None:
     notes = data.get("body")
     notes = notes.replace("\x00", "")[:6000] if isinstance(notes, str) else ""
     suffix, _ = _package_format()
-    filename = f"AI-Defender-{version}-{suffix}"
     assets = data.get("assets", [])
     if not isinstance(assets, list):
         raise UpdateError("metadata")
-    matching = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == filename]
-    if suffix and len(matching) == 1:
+    suffixes = (_native_format(), suffix)
+    for candidate in filter(None, suffixes):
+        filename = f"AI-Defender-{version}-{candidate}"
+        matching = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == filename]
+        if len(matching) != 1:
+            continue
         asset, = matching
         size, digest = asset.get("size"), asset.get("digest")
         release = Release(version, filename, digest or "", size or 0, notes)
@@ -220,10 +240,23 @@ def install_release(release: Release, executable: Path, *, installed=__version__
 
     check_cancelled()
     suffix, extension = _package_format()
+    if release.native_installer:
+        suffix = _native_format()
     if (_version_key(release.version) <= _version_key(installed) or not suffix
             or release.filename != f"AI-Defender-{release.version}-{suffix}"
             or not re.fullmatch(_DIGEST, release.digest) or not 0 < release.size <= _MAX_ARCHIVE):
         raise UpdateError("asset")
+    if release.native_installer:
+        # Keep the verified file available for the native installer.
+        stage = Path(mkdtemp(prefix="aidefender-native-update-"))
+        path = stage / release.filename
+        try:
+            _download(release, path, report, check_cancelled)
+            check_cancelled()
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        return path
     root = installation_root(executable)
     updates = root / "updates"
     if not executable.is_absolute() or any(is_link(path.lstat()) for path in (executable, *executable.parents)):
@@ -263,9 +296,63 @@ def install_release(release: Release, executable: Path, *, installed=__version__
     return target / bundle.name / launcher_name
 
 
+def _appimage_target():
+    running = os.environ.get("APPIMAGE")
+    if running:
+        target = Path(running).resolve(strict=True)
+    else:
+        configured = Path(os.environ.get("XDG_DATA_HOME", ""))
+        data = configured if configured.is_absolute() else Path.home() / ".local" / "share"
+        directory = data / "ai-defender"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = directory / "AI-Defender.AppImage"
+    if os.path.lexists(target):
+        if not stat.S_ISREG(target.lstat().st_mode):
+            raise UpdateError("folder")
+        with target.open("rb") as stream:
+            header = stream.read(11)
+        if not header.startswith(b"\x7fELF") or header[8:] != b"AI\x02":
+            raise UpdateError("folder")
+    return target
+
+
+def launch_native(release: Release, installer: Path):
+    suffix = _native_format()
+    if not suffix or installer.name != release.filename or installer.name != f"AI-Defender-{release.version}-{suffix}":
+        raise UpdateError("asset")
+    if suffix == _WINDOWS_SETUP:
+        launch_update(installer)
+    elif suffix == _LINUX_APPIMAGE:
+        target = _appimage_target()
+        with TemporaryDirectory(prefix=".aidefender-update-", dir=target.parent) as temp:
+            stage = Path(temp)
+            image = stage / "update.AppImage"
+            shutil.copyfile(installer, image)
+            image.chmod(0o700)
+            backup = stage / "previous.AppImage"
+            if target.exists():
+                os.link(target, backup)
+            image.replace(target)
+            try:
+                launch_update(target)
+            except OSError:
+                if backup.exists():
+                    backup.replace(target)
+                else:
+                    target.unlink()
+                raise
+        shutil.rmtree(installer.parent, ignore_errors=True)
+    else:
+        subprocess.run(["/usr/bin/open", str(installer)], check=True, timeout=_TIMEOUT)
+
+
 def launch_update(executable: Path, *args: str) -> subprocess.Popen:
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
     if sys.platform == "linux":
+        if Path(env.get("APPDIR", "")).name.startswith("appimage_extracted_"):
+            env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
+        for name in ("APPIMAGE", "APPDIR", "ARGV0", "OWD"):
+            env.pop(name, None)
         original = env.pop("LD_LIBRARY_PATH_ORIG", None)
         if original is None:
             env.pop("LD_LIBRARY_PATH", None)

@@ -1,5 +1,7 @@
-"""Desktop update manager for the portable Windows and Linux builds."""
+"""Desktop update manager for native installers and portable archives."""
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
@@ -130,8 +132,9 @@ class UpdateManager:
     def _offer(self):
         release = self.release
         self.status.configure(text=f"Доступна версия {release.version}")
-        if getattr(sys, "frozen", False) and release.filename and not os.environ.get("APPIMAGE"):
-            self.options.pack(anchor="w")
+        if getattr(sys, "frozen", False) and release.filename:
+            if not release.native_installer:
+                self.options.pack(anchor="w")
             self.action.configure(text="Установить", command=self._install, state="normal")
         else:
             self.action.configure(text="Открыть релиз", command=lambda: webbrowser.open(release.page), state="normal")
@@ -139,7 +142,10 @@ class UpdateManager:
     def _install(self):
         release = self.release
         current = Path(sys.executable)
-        replace = self.mode.get() == "replace"
+        if release.native_installer and self.scan_running():
+            self.status.configure(text="Дождись завершения проверки и нажми «Установить».")
+            return
+        replace = not release.native_installer and self.mode.get() == "replace"
         self.cancel_install = cancel = Event()
         progress = SimpleQueue()
         self.progress.configure(mode="determinate", value=0, maximum=release.size)
@@ -170,8 +176,11 @@ class UpdateManager:
                     "integrity": "Контрольная сумма не совпала. Попробуй скачать ещё раз.",
                 }.get(error, "Не удалось обновить. Проверь сеть и доступ к папке программы.")
                 self.status.configure(text=message)
-                self.options.pack(anchor="w")
+                if not release.native_installer:
+                    self.options.pack(anchor="w")
                 self.action.configure(text="Установить", command=self._install, state="normal")
+            elif release.native_installer:
+                self._open_native_installer(launcher, cancel.is_set())
             elif replace:
                 self.status.configure(text="Обновление готово. Закрой другие окна AI-Defender перед заменой.")
                 self.action.configure(text="Заменить и перезапустить", state="normal",
@@ -185,6 +194,23 @@ class UpdateManager:
         self._run(lambda: updates.install_release(
             release, current, replace=replace, progress=lambda *state: progress.put(state), cancelled=cancel.is_set,
         ), done, on_poll=refresh)
+
+    def _open_native_installer(self, launcher, cancelled):
+        if cancelled:
+            message = "Обновление отменено. Текущая сборка готова к работе."
+        elif self.scan_running():
+            message = "Дождись завершения проверки и нажми «Установить»."
+        else:
+            try:
+                updates.launch_native(self.release, launcher)
+            except (OSError, updates.UpdateError, subprocess.SubprocessError):
+                message = "Не удалось открыть обновление. Проверь доступ к папке программы и попробуй ещё раз."
+            else:
+                self.root.destroy()
+                return
+        shutil.rmtree(launcher.parent, ignore_errors=True)
+        self.status.configure(text=message)
+        self.action.configure(text="Установить", command=self._install, state="normal")
 
     def _show_progress(self, phase, received, total):
         if phase == "download":
