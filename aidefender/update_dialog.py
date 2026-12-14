@@ -11,6 +11,7 @@ from tkinter import ttk
 import webbrowser
 
 from . import __version__, updates
+from .desktop_display import scaled_pixels
 
 
 class UpdateManager:
@@ -38,8 +39,10 @@ class UpdateManager:
             self.panel.withdraw()
             self.panel.transient(self.root)
             self.panel.title("Обновления AI-Defender")
-            self.panel.geometry("460x340")
-            self.panel.minsize(360, 250)
+            width = min(scaled_pixels(self.root, 460), self.root.winfo_screenwidth())
+            height = min(scaled_pixels(self.root, 340), self.root.winfo_screenheight())
+            self.panel.geometry(f"{width}x{height}")
+            self.panel.minsize(min(scaled_pixels(self.root, 360), width), min(scaled_pixels(self.root, 250), height))
             self.panel.protocol("WM_DELETE_WINDOW", self.panel.withdraw)
             body = ttk.Frame(self.panel, padding=16)
             body.pack(fill="both", expand=True)

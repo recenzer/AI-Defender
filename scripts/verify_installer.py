@@ -1,5 +1,7 @@
 """Smoke-test the installed Windows payload or the Linux AppImage on a test runner."""
 import argparse
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -65,6 +67,13 @@ def windows(installer, scratch, env):
                     handle = command("powershell.exe", "-NoProfile", "-Command",
                                      f"(Get-Process -Id {app.pid}).MainWindowHandle", cwd=scratch, env=env)
                     if int(handle):
+                        user32 = ctypes.windll.user32
+                        user32.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
+                        user32.GetWindowDpiAwarenessContext.restype = wintypes.HANDLE
+                        user32.GetAwarenessFromDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+                        context = user32.GetWindowDpiAwarenessContext(int(handle))
+                        if user32.GetAwarenessFromDpiAwarenessContext(context) != 1:
+                            raise RuntimeError("The installed desktop window is not system DPI aware")
                         break
                     sleep(.25)
                 else:

@@ -12,6 +12,7 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from . import __version__, analyzer_setup, updates
 from .app_icon import shield_png
+from .desktop_display import configure_windows_dpi, scaled_pixels
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
 from .nuclei_report import read_report
@@ -198,10 +199,12 @@ class _Window:
         self.extended = tk.BooleanVar(root, packaged)
         self.using_extra = False
         root.title(f"AI-Defender {__version__}")
-        self.icon = tk.PhotoImage(master=root, data=shield_png())
+        self.icon = tk.PhotoImage(master=root, data=shield_png(scaled_pixels(root, 32)))
         root.iconphoto(True, self.icon)
-        root.geometry(f"{min(920, root.winfo_screenwidth() - 40)}x{min(740, root.winfo_screenheight() - 90)}")
-        root.minsize(580, 510)
+        width = min(scaled_pixels(root, 920), root.winfo_screenwidth() - scaled_pixels(root, 40))
+        height = min(scaled_pixels(root, 740), root.winfo_screenheight() - scaled_pixels(root, 90))
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(scaled_pixels(root, 580), width), min(scaled_pixels(root, 510), height))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
         body = self.body = ttk.Frame(root, padding=(20, 12, 20, 16))
@@ -882,6 +885,7 @@ class _Window:
 
 
 def main() -> None:
+    configure_windows_dpi()
     args = sys.argv[1:]
     frozen = getattr(sys, "frozen", False)
     executable = Path(sys.executable)
