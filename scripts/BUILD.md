@@ -24,8 +24,9 @@ ZIP containing `AI-Defender.app`. The verifier extracts it and opens the app
 using Launch Services. Add `--screenshot` on a Mac with a desktop session to
 capture the opened window. GitHub Actions runs this check on both architectures.
 
-The preview uses ad-hoc signing. A public download needs a Developer ID
-signature and Apple notarization for a verified first launch under Gatekeeper.
+The bundle uses ad-hoc signing. Gatekeeper may require first-launch approval
+in System Settings under Privacy & Security. Developer ID signing and Apple
+notarization are separate from this build.
 Prepared local analyzers can be placed in a `tools` directory next to the app
 or under `~/Library/Application Support/AI-Defender/tools`.
 

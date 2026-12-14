@@ -12,7 +12,7 @@
 
 - **Windows x64.** Распакуй весь ZIP и запусти `AI-Defender.exe`. Для терминала в той же папке есть `aidefender-cli.exe`.
 - **Linux x86-64.** Распакуй `.tar.gz` в файловую систему Linux и запусти `./AI-Defender` или `./aidefender-cli`. Архив для Debian, Ubuntu, Fedora и Arch. Для окна в WSL2 нужна WSLg.
-- **macOS 15+ (Apple Silicon и Intel).** CLI из исходников с [нативным комплектом анализаторов](ADVANCED.md#подготовить-анализаторы-на-macos).
+- **macOS 15+ (Apple Silicon и Intel).** Скачай ZIP для своего процессора, распакуй и открой `AI-Defender.app`. Если macOS заблокирует первый запуск, открой **Системные настройки → Конфиденциальность и безопасность → Всё равно открыть**. Для расширенных проверок [подготовь анализаторы](ADVANCED.md#подготовить-анализаторы-на-macos).
 - **Исходники.** Для CLI нужен Python 3.11+. На Windows окно можно открыть через [Scan Project.cmd](Scan%20Project.cmd), если в Python установлен Tcl/Tk.
 
 ## Что можно проверить
