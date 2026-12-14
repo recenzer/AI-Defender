@@ -16,6 +16,20 @@ pinned wheels. Without `--output`, final archives stay in a system temporary
 directory for review. Intermediate files are removed. A failed verification
 does not copy any package to the requested output.
 
+## Build the macOS Finder application
+
+On Apple Silicon or Intel macOS with native CPython 3.12 and Tcl/Tk, run
+`python3.12 -B scripts/build.py`. The script creates an architecture-specific
+ZIP containing `AI-Defender.app`. The verifier extracts it and opens the app
+using Launch Services. Add `--screenshot` on a Mac with a desktop session to
+capture the opened window. GitHub Actions runs this check on both architectures.
+
+The bundle uses ad-hoc signing. Gatekeeper may require first-launch approval
+in System Settings under Privacy & Security. Developer ID signing and Apple
+notarization are separate from this build.
+Prepared local analyzers can be placed in a `tools` directory next to the app
+or under `~/Library/Application Support/AI-Defender/tools`.
+
 ## Build and verify the Linux archive
 
 Build distributable Linux archives on Debian 12 x86-64 with CPython 3.12 and Tcl/Tk 8.6. The release workflow uses the official `python:3.12-bookworm` container with Git, binutils, `libtcl8.6` and `libtk8.6`. Ubuntu 24.04 x86-64 or WSL2 can also build a local candidate with `python3-venv`, `python3-tk`, Git and binutils. Keep the build and extracted application on a Linux filesystem so the executable bits and relative symlinks stay intact.

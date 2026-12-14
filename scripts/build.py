@@ -1,6 +1,7 @@
 """Build and verify a release candidate for the current host from committed sources."""
 import argparse
 from pathlib import Path
+import platform
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
@@ -20,10 +21,14 @@ def main():
     parser.add_argument("--use-current-env", action="store_true", help="use an environment with the pinned build tools already installed")
     parser.add_argument("--wheelhouse", type=Path, help="install the pinned tools offline from this directory")
     parser.add_argument("--tk-license", type=Path, help="Linux Tcl/Tk license path when Tk is not in the system location")
+    parser.add_argument("--screenshot", action="store_true", help="capture the verified macOS window")
     args = parser.parse_args()
-    if sys.version_info[:2] != (3, 12) or sys.platform not in {"win32", "linux"}:
-        parser.error("Use CPython 3.12 on Windows x64 or Ubuntu 24.04 x86-64.")
-    if sys.platform == "win32" and args.tk_license:
+    target = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
+    if sys.version_info[:2] != (3, 12) or target is None:
+        parser.error("Use CPython 3.12 on supported Windows, Linux or macOS.")
+    if args.screenshot and target != "macos":
+        parser.error("--screenshot is only available for the macOS Finder bundle.")
+    if target != "linux" and args.tk_license:
         parser.error("--tk-license is only needed for Linux builds.")
     if args.use_current_env and args.wheelhouse:
         parser.error("--wheelhouse requires a fresh build environment.")
@@ -32,7 +37,6 @@ def main():
     revision = git("rev-parse", "HEAD")
     version = tomllib.loads(git("show", f"{revision}:pyproject.toml"))["project"]["version"]
     windows = sys.platform == "win32"
-    platform = "windows" if windows else "linux"
     output = args.output.resolve() if args.output else None
     if output is not None and (output.exists() or not output.parent.is_dir()):
         parser.error("--output must be a new directory inside an existing parent directory.")
@@ -46,12 +50,17 @@ def main():
             python = environment / ("Scripts/python.exe" if windows else "bin/python")
             wheelhouse = ["--no-index", "--find-links", args.wheelhouse.resolve(strict=True)] if args.wheelhouse else []
             run(python, "-m", "pip", "--isolated", "install", "--only-binary=:all:", "--require-hashes",
-                "-r", ROOT / "scripts" / f"{platform}-requirements.txt", *wheelhouse)
+                "-r", ROOT / "scripts" / f"{target}-requirements.txt", *wheelhouse)
 
         artifacts = work / "release"
         if windows:
             run(python, ROOT / "scripts/build_release.py", "--output", artifacts)
             run(python, ROOT / "scripts/verify_release.py", artifacts)
+        elif target == "macos":
+            run(python, ROOT / "scripts/build_macos.py", "--output", artifacts)
+            screenshot = ["--screenshot", artifacts / f"AI-Defender-macos-{platform.machine()}.png"] if args.screenshot else []
+            run(python, ROOT / "scripts/verify_macos.py",
+                artifacts / f"AI-Defender-{version}-macos-{platform.machine()}.zip", *screenshot)
         else:
             tk = ["--tk-license", args.tk_license.resolve(strict=True)] if args.tk_license else []
             run(python, ROOT / "scripts/build_linux.py", "--output", artifacts, *tk)

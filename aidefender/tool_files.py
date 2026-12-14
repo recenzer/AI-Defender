@@ -65,7 +65,11 @@ def tools_dir() -> Path:
     if "AIDEFENDER_TOOLS_DIR" in os.environ:
         return Path(os.environ["AIDEFENDER_TOOLS_DIR"])
     if getattr(sys, "frozen", False):
-        return installation_root(Path(sys.executable)) / "tools"
+        executable = Path(sys.executable)
+        if sys.platform == "darwin" and executable.parent.name == "MacOS" and executable.parents[2].suffix == ".app":
+            adjacent = executable.parents[3] / "tools"
+            return adjacent if adjacent.is_dir() else Path.home() / "Library" / "Application Support" / "AI-Defender" / "tools"
+        return installation_root(executable) / "tools"
     return Path(__file__).resolve().parents[1] / "build" / "tools"
 
 
