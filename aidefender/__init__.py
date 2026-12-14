@@ -1,3 +1,3 @@
 """Read-only project checks and explicit agent authorization."""
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"

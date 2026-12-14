@@ -1,0 +1,71 @@
+name: macOS offline project scan
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-scan:
+    name: Offline scan (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13'
+
+      - name: Prepare and verify native analyzers
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
+          tools="$(cd "$RUNNER_TEMP" && pwd -P)/ad-tools"
+          python -B scripts/prepare_macos_tools.py --download --output "$tools"
+          export AIDEFENDER_TOOLS_DIR="$tools"
+          python -B - <<'PY'
+          from aidefender.macos_tools import MAC_NAMES
+          from aidefender.tool_files import verified_tool
+
+          for key in MAC_NAMES:
+              print(f"Verified executable {verified_tool(key).name}", flush=True)
+          PY
+          echo "AIDEFENDER_TOOLS_DIR=$tools" >> "$GITHUB_ENV"
+
+      - name: Scan Composer lockfiles and run linters with network denied
+        env:
+          PYTHONPATH: tests
+        run: |
+          /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
+            python -B -m unittest -v test_macos_tools test_extended_tools test_osv_scanner
+
+      - name: Prepare Trivy vulnerability database
+        run: |
+          "$AIDEFENDER_TOOLS_DIR/trivy/trivy" --cache-dir "$AIDEFENDER_TOOLS_DIR/trivy/cache" \
+            image --download-db-only --skip-version-check --disable-telemetry
+
+      - name: Audit workflow and image fixtures with network denied
+        env:
+          PYTHONPATH: tests
+          AIDEFENDER_TEST_LOCAL_ANALYZERS: '1'
+        run: |
+          /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
+            python -B -m unittest -v test_local_analyzers

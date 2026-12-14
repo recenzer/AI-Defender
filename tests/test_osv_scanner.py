@@ -16,10 +16,11 @@ from aidefender.scan import scan_project
 from aidefender.tool_files import ToolError, verified_tool
 from aidefender.reports import _report
 from aidefender import ubuntu_osv
+from release_fixtures import invoke
 
 
-def fixture_database(root, *, age=0):
-    folder = root / "osv-scalibr" / "PyPI"
+def fixture_database(root, *, age=0, ecosystem="PyPI", package="ad-fixture-only"):
+    folder = root / "osv-scalibr" / ecosystem
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / "all.zip"
     advisory = {
@@ -29,7 +30,7 @@ def fixture_database(root, *, age=0):
         "published": "2025-01-03T00:00:00Z",
         "summary": "Local synthetic fixture",
         "database_specific": {"severity": "HIGH"},
-        "affected": [{"package": {"ecosystem": "PyPI", "name": "ad-fixture-only"}, "versions": ["1.0.0"],
+        "affected": [{"package": {"ecosystem": ecosystem, "name": package}, "versions": ["1.0.0"],
                       "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "1.0.0"}, {"fixed": "1.0.1"}]}]}],
     }
     with ZipFile(file, "w") as archive:
@@ -141,6 +142,37 @@ def _have_osv():
 
 @unittest.skipUnless(_have_osv(), "the prepared pinned OSV binary is required")
 class DependencyIntegrationTests(unittest.TestCase):
+    def test_composer_lock_with_extended_offline_cli(self):
+        package = "example/ad-fixture-only"
+        with TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            work = root / "project"
+            work.mkdir()
+            cache = root / "db"
+            fixture_database(cache, ecosystem="Packagist", package=package)
+            lockfile = work / "composer.lock"
+            with patch.dict("os.environ", {"AIDEFENDER_OSV_CACHE": str(cache)}):
+                for version, exit_code in [("v1.0.0", 1), ("v1.0.1", 0)]:
+                    with self.subTest(version=version):
+                        payload = json.dumps({"packages": [{"name": package, "version": version}], "packages-dev": []})
+                        lockfile.write_text(payload, encoding="utf-8")
+                        code, output, error = invoke("scan", work, "--extended", "--osv", "--local-analyzers",
+                                                     "--strict", "--format", "json")
+                        self.assertEqual(error, "")
+                        report = json.loads(output)
+                        self.assertEqual((code, report["incomplete"]), (exit_code, False), report["tools"])
+                        osv = next(tool for tool in report["tools"] if tool["name"] == "osv")
+                        self.assertEqual((osv["status"], osv["inputs"], osv["findings"]), ("completed", 1, exit_code))
+                        self.assertEqual([item["rule"] for item in report["findings"]],
+                                         ["OSV-CVE-2099-00001"] if exit_code else [])
+                        if exit_code:
+                            finding = report["findings"][0]
+                            self.assertEqual((finding["ecosystem"], finding["package"], finding["version"], finding["path"]),
+                                             ("Packagist", package, version, "composer.lock"))
+                            self.assertEqual(finding["sources"], ["osv"])
+                        self.assertEqual({path.name: path.read_text(encoding="utf-8") for path in work.iterdir()},
+                                         {lockfile.name: payload})
+
     def test_real_osv_and_no_network_configuration(self):
         with TemporaryDirectory() as name:
             root = Path(name)
