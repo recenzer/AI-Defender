@@ -1,19 +1,41 @@
 """Command-line interface. Project files and agent requests are data, never code."""
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import sys
 from urllib.parse import quote
 
 from . import __version__
-from .model import SEVERITY
+from .model import Finding, SEVERITY
 from .fileio import read_regular
 from .scan import MAX_FINDINGS, scan_project, Scan, sort_findings
 from .secrets import redact_credentials
 
 MAX_JSON_BYTES = 2 * 1024 * 1024
+
+
+def changed_paths(manifest: Path) -> set[str]:
+    """Read an explicit UTF-8 NUL-delimited list of checkout-relative Git paths."""
+    data = read_regular(manifest, MAX_JSON_BYTES)
+    if not data:
+        return set()
+    if not data.endswith(b"\0"):
+        raise ValueError("the changed-file manifest must end with NUL")
+    paths = set(data[:-1].decode("utf-8").split("\0"))
+    for path in paths:
+        if not path or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/")):
+            raise ValueError("the changed-file manifest contains an invalid path")
+    return paths
+
+
+def changed_location(finding, paths):
+    # The scanner reports archive members under the filename followed by "!/".
+    # Dependency findings may include more than one artifact or lockfile.
+    locations = (finding.path, *getattr(finding, "locations", ()))
+    return next((location for location in locations
+                 if location in paths or ("!/" in location and location.partition("!/")[0] in paths)), None)
 
 
 def unique_keys(items):
@@ -120,6 +142,8 @@ def main(argv=None):
     scan.add_argument("--format", choices=("text", "json", "sarif"), default="text")
     scan.add_argument("--fail-on", choices=(*SEVERITY, "none"), default="high")
     scan.add_argument("--import-sarif", type=Path, action="append", default=[])
+    scan.add_argument("--changed-files", type=Path, metavar="MANIFEST",
+                      help="report findings only on paths in a UTF-8 NUL-delimited manifest")
     scan.add_argument("--osv", action="store_true", help="check resolved dependencies with the local OSV database")
     scan.add_argument("--local-analyzers", action="store_true", help="audit workflows and saved images with offline tools")
     scan.add_argument("--strict", action="store_true", help="fail on incomplete input or no readable text files")
@@ -431,8 +455,12 @@ def main(argv=None):
         from .osv_scanner import prepared as osv_prepared
         from .tool_files import local_analyzers_prepared
 
+        changed = changed_paths(args.changed_files) if args.changed_files is not None else None
         frozen = getattr(sys, "frozen", False)
         options = {"local_analyzers": True} if args.local_analyzers or (frozen and local_analyzers_prepared()) else {}
+        remaining_paths = changed.copy() if changed is not None else None
+        if remaining_paths is not None:
+            options["remaining_paths"] = remaining_paths
         result = scan_project(args.root, extended=args.extended, osv=args.osv or (frozen and osv_prepared()), **options)
         if args.import_sarif:
             from .imports import from_sarif
@@ -446,8 +474,21 @@ def main(argv=None):
                 result.imported += min(remaining, len(findings))
                 result.import_omitted += omitted + max(0, len(findings) - remaining)
             sort_findings(result)
+        scope = None
+        if changed is not None:
+            result.findings = [replace(item, path=location) for item in result.findings
+                               if (location := changed_location(item, changed)) is not None]
+            scope = {"mode": "changed-files", "selected_paths": len(changed), "uninspected_paths": len(remaining_paths)}
+            if remaining_paths:
+                result.input_gaps.append(Finding(
+                    "SCAN.INPUT.SCOPE", "medium", ".", 1,
+                    f"{len(remaining_paths)} changed paths did not reach a supported scanner.",
+                    "Review skipped, unrecognized or unreadable changed files separately.",
+                ))
         if args.format == "json":
             report = asdict(result)
+            if scope is not None:
+                report["scope"] = scope
             if not result.tools and not args.extended:
                 report.pop("tools")
             report["incomplete"] = result.incomplete
@@ -455,8 +496,13 @@ def main(argv=None):
                 finding["path"] = redact_credentials(finding["path"])
             write_json(report)
         elif args.format == "sarif":
-            write_json(sarif(result))
+            report = sarif(result)
+            if scope is not None:
+                report["runs"][0]["properties"] = {"aidefenderScope": scope}
+            write_json(report)
         else:
+            if scope is not None:
+                print(f"Finding scope: {len(changed)} changed paths, {len(remaining_paths)} uninspected.")
             text_report(result)
         if (result.errors or result.import_omitted or (args.strict and result.incomplete)
                 or any(tool.status == "incomplete" for tool in result.tools)):

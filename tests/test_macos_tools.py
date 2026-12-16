@@ -1,4 +1,5 @@
 from dataclasses import replace
+from errno import EACCES, EIO
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -110,7 +111,7 @@ class MacToolsTests(unittest.TestCase):
                     patch.object(tool_files.platform, "machine", return_value=arch),
                     patch.dict(os.environ, {variable: str(data)}, clear=True),
                 ):
-                    self.assertTrue(analyzer_setup.should_offer())
+                    self.assertTrue(analyzer_setup.enabled())
                     self.assertEqual(tool_files.tools_dir(), bundled)
                     managed = tool_files.managed_tools_dir()
                     self.assertTrue(managed.is_relative_to(data))
@@ -118,59 +119,154 @@ class MacToolsTests(unittest.TestCase):
                         target = analyzer_path(managed, key, system)
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.touch()
-                    cache = managed / "osv" / "cache" / "osv-scalibr"
-                    for ecosystem in analyzer_setup.ECOSYSTEMS:
-                        folder = cache / ecosystem
-                        folder.mkdir(parents=True)
-                        (folder / "all.zip").touch()
-                        (folder / "all.json").touch()
-                    db = managed / "trivy" / "cache" / "db"
-                    db.mkdir(parents=True)
-                    (db / "trivy.db").touch()
-                    (db / "metadata.json").touch()
-
-                    self.assertFalse(analyzer_setup.should_offer())
                     self.assertEqual(tool_files.tools_dir(), managed)
                     with patch.object(tool_files, "_verified_path", side_effect=lambda path, *_: path):
                         self.assertEqual(tool_files.verified_tool("node").parent, bundled / "site")
                         self.assertEqual(tool_files.verified_tool("ruff").parent, managed)
 
-    def test_managed_setup_only_publishes_all_tools_and_databases_together(self):
-        def tools(system, keys, output, *, progress):
-            for key in keys:
-                progress(key)
-                folder = output if key in {"ruff", "hadolint"} else output / key
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / (MAC_NAMES[key] + (".exe" if system == "win32" else ""))).touch()
+    def test_selects_analyzers_for_project_inputs_and_server_roles(self):
+        with TemporaryDirectory() as temporary:
+            project = Path(temporary).resolve()
+            (project / "README.md").touch()
+            self.assertEqual(analyzer_setup.project_selection(project), analyzer_setup.Selection())
+            for name in ("app.py", "package-lock.json", "different.tar"):
+                (project / name).touch()
+            (project / "node_modules").mkdir()
+            (project / "node_modules" / "Cargo.lock").touch()
+            workflows = project / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").touch()
+            selected = analyzer_setup.project_selection(project)
+            self.assertEqual(selected.tools, ("osv", "ruff", "zizmor"))
+            self.assertEqual(selected.ecosystems, ("npm",))
+        self.assertEqual(analyzer_setup.server_selection().tools, ("osv",))
+        self.assertEqual(analyzer_setup.server_selection().ecosystems, ("Alpine", "Debian", "Ubuntu"))
 
-        def db(_source, output, ecosystem):
-            folder = output / "cache" / "osv-scalibr" / ecosystem
-            folder.mkdir(parents=True)
-            for name in ("all.zip", "all.json"):
-                (folder / name).touch()
-
-        def trivy(binary, _work):
-            folder = binary.parent / "cache" / "db"
-            folder.mkdir(parents=True)
-            for name in ("trivy.db", "metadata.json"):
-                (folder / name).touch()
-
+    def test_repairs_selected_components_without_losing_existing_analyzers(self):
         with TemporaryDirectory() as temporary:
             target = Path(temporary).resolve() / "data" / "managed-tools"
-            stages = []
-            with patch.object(analyzer_setup, "managed_tools_dir", return_value=target), \
-                    patch.object(analyzer_setup, "prepare_tools", side_effect=tools) as download, \
-                    patch.object(analyzer_setup, "database", side_effect=db), \
-                    patch.object(analyzer_setup, "_trivy_database", side_effect=OSError("download")) as trivy_step:
+            target.mkdir(parents=True)
+            binary = analyzer_path(target, "osv", analyzer_setup.sys.platform)
+            binary.parent.mkdir()
+            binary.write_bytes(b"corrupt")
+            ruff = analyzer_path(target, "ruff", analyzer_setup.sys.platform)
+            ruff.write_bytes(b"good")
+            old = target / "osv" / "cache" / "osv-scalibr" / "PyPI" / "all.zip"
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"keep")
+
+            def tools(system, keys, output, *, progress):
+                self.assertEqual(tuple(keys), ("osv",))
+                progress("osv")
+                exe = analyzer_path(output, "osv", system)
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"replacement")
+
+            def db(_source, output, ecosystem):
+                self.assertEqual(ecosystem, "npm")
+                folder = output / "cache" / "osv-scalibr" / ecosystem
+                folder.mkdir(parents=True)
+                (folder / "all.zip").write_bytes(b"new")
+
+            selection = analyzer_setup.Selection(("osv",), ("npm",))
+            with (
+                patch.object(analyzer_setup, "managed_tools_dir", return_value=target),
+                patch.object(analyzer_setup, "current_assets", return_value=assets_for("win32", "AMD64")),
+                patch.object(analyzer_setup, "platform_tool"),
+                patch.object(analyzer_setup, "verified_tool", side_effect=tool_files.ToolError("untrusted")),
+                patch.object(analyzer_setup, "osv_database", return_value=None),
+                patch.object(analyzer_setup, "prepare_tools", side_effect=tools),
+                patch.object(analyzer_setup, "database", side_effect=OSError("download")) as database,
+                patch.object(analyzer_setup, "_database", return_value=("2026-12-01", True)),
+            ):
+                setup = analyzer_setup.plan(selection)
+                self.assertEqual(setup.tools, ("osv",))
+                self.assertEqual(setup.ecosystems, ("npm",))
                 with self.assertRaises(OSError):
-                    analyzer_setup.install(stages.append)
-                self.assertFalse(target.exists())
-                self.assertEqual(list(target.parent.iterdir()), [])
-                trivy_step.side_effect = trivy
-                analyzer_setup.install(stages.append)
-                self.assertTrue(analyzer_setup._complete(target))
-                self.assertIn("OSV · Packagist", stages)
-                self.assertIn("Trivy · база образов", stages)
-                download.reset_mock()
-                analyzer_setup.install(stages.append)
-                download.assert_not_called()
+                    analyzer_setup.install(setup, lambda _: None)
+                self.assertEqual(binary.read_bytes(), b"corrupt")
+                database.side_effect = db
+                analyzer_setup.install(setup, lambda _: None)
+                self.assertEqual(binary.read_bytes(), b"replacement")
+                self.assertEqual(ruff.read_bytes(), b"good")
+                self.assertEqual(old.read_bytes(), b"keep")
+                self.assertFalse(list(target.parent.glob(".download-*")))
+                self.assertFalse(list(target.parent.glob(".recovery-*")))
+
+    def test_publish_keeps_recovery_files_when_rollback_is_denied(self):
+        for rollback_denied in (False, True):
+            with self.subTest(rollback_denied=rollback_denied), TemporaryDirectory() as temporary:
+                target = Path(temporary).resolve() / "data" / "managed-tools"
+                setup = analyzer_setup.SetupPlan(("osv", "ruff"), (), False, 0, 0, 0)
+                installed = {key: analyzer_path(target, key, analyzer_setup.sys.platform) for key in setup.tools}
+                for key, path in installed.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(f"original {key}".encode())
+
+                def prepare_tools(system, keys, output, *, progress):
+                    for key in keys:
+                        binary = analyzer_path(output, key, system)
+                        binary.parent.mkdir(parents=True, exist_ok=True)
+                        binary.write_bytes(f"replacement {key}".encode())
+
+                rename = Path.rename
+
+                def fail_rename(source, dest):
+                    if dest == installed["ruff"]:
+                        if any(part.startswith(".download-") for part in source.parts):
+                            raise OSError(EIO, "simulated publish failure")
+                        if rollback_denied and source.parent.name.startswith(".recovery-"):
+                            raise PermissionError(EACCES, "simulated rollback access denial")
+                    return rename(source, dest)
+
+                with (
+                    patch.object(analyzer_setup, "managed_tools_dir", return_value=target),
+                    patch.object(analyzer_setup, "current_assets", return_value=assets_for("win32", "AMD64")),
+                    patch.object(analyzer_setup, "prepare_tools", side_effect=prepare_tools),
+                    patch.object(Path, "rename", new=fail_rename),
+                ):
+                    if rollback_denied:
+                        with self.assertLogs("aidefender.analyzer_setup", level="ERROR") as messages:
+                            with self.assertRaisesRegex(tool_files.ToolError, "^setup_rollback_failed$"):
+                                analyzer_setup.install(setup, lambda _: None)
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            analyzer_setup.install(setup, lambda _: None)
+                        self.assertEqual(caught.exception.errno, EIO)
+                self.assertEqual(installed["osv"].read_bytes(), b"original osv")
+                self.assertFalse(list(target.parent.glob(".download-*")))
+                recoveries = list(target.parent.glob(".recovery-*"))
+                if rollback_denied:
+                    self.assertFalse(installed["ruff"].exists())
+                    self.assertEqual(len(recoveries), 1)
+                    self.assertIn(recoveries[0].name, messages.output[0])
+                    rescued = recoveries[0] / installed["ruff"].relative_to(target)
+                    self.assertEqual(rescued.read_bytes(), b"original ruff")
+                else:
+                    self.assertEqual(installed["ruff"].read_bytes(), b"original ruff")
+                    self.assertEqual(recoveries, [])
+
+    def test_refresh_reuses_verified_binary_and_estimates_previous_database_size(self):
+        with TemporaryDirectory() as temporary:
+            cache = Path(temporary).resolve()
+            archive = cache / "osv-scalibr" / "npm" / "all.zip"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"existing database")
+            with (
+                patch.object(analyzer_setup, "current_assets", return_value=assets_for("win32", "AMD64")),
+                patch.object(analyzer_setup, "platform_tool"),
+                patch.object(analyzer_setup, "verified_tool", return_value=cache / "osv-scanner.exe"),
+                patch.object(analyzer_setup, "osv_database", return_value=(cache, "2026-12-16", True)),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                selected = analyzer_setup.Selection(("osv",), ("npm",))
+                self.assertFalse(analyzer_setup.plan(selected).actionable)
+                refreshed = analyzer_setup.plan(selected, refresh=True)
+                self.assertEqual(refreshed.tools, ())
+                self.assertEqual(refreshed.ecosystems, ("npm",))
+                self.assertEqual(refreshed.download_bytes, 0)
+                self.assertEqual(refreshed.database_bytes, archive.stat().st_size)
+
+
+if __name__ == "__main__":
+    unittest.main()

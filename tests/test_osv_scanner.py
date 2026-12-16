@@ -114,6 +114,34 @@ class DependencyUnitTests(unittest.TestCase):
         self.assertEqual(len(result), 3)
         self.assertIn("GHSA", next(x.message for x in result if x.path == "a/requirements.txt" and x.severity == "high"))
 
+    def test_queries_selected_ecosystems_from_managed_and_bundled_caches(self):
+        python = ("PyPI", "fixture", "1.0.0")
+        npm = ("npm", "fixture", "1.0.0")
+        packages = {python: {"requirements.txt"}, npm: {"package-lock.json"}}
+        with TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            managed, bundled = root / "managed", root / "bundled"
+            bad = fixture_database(managed, ecosystem="PyPI")
+            bad.write_bytes(b"x" * bad.stat().st_size)
+            fixture_database(bundled, ecosystem="PyPI")
+            fixture_database(managed, ecosystem="npm")
+
+            def query(_exe, cache, selected):
+                self.assertEqual(selected, {npm: packages[npm]} if cache == managed else {python: packages[python]})
+                rows = [{"package": dict(zip(("ecosystem", "name", "version"), key)),
+                         "vulnerabilities": []} for key in selected]
+                return {"results": [{"packages": rows}]}, 0
+
+            with (
+                patch.object(osv_scanner, "database_caches", return_value=(managed, bundled)),
+                patch.object(osv_scanner, "verified_tool", return_value="local-exe"),
+                patch.object(osv_scanner, "_query", side_effect=query) as queried,
+            ):
+                run, findings = osv_scanner.analyze_packages(packages)
+            self.assertEqual(run.status, "completed")
+            self.assertEqual(queried.call_count, 2)
+            self.assertEqual(findings, [])
+
     def test_missing_unsupported_and_corrupt_packages_are_distinct(self):
         stack = osv_scanner.Dependencies()
         self.assertEqual(stack.analyze()[0].reason, "osv_no_lock")

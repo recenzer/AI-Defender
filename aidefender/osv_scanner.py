@@ -3,7 +3,6 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from hashlib import file_digest
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -18,8 +17,9 @@ from .fileio import is_link, read_regular
 from .inventory import LOCKS, VERSION, decode_lock, package_entries
 from .linux_inventory import DISTRIBUTION_DATABASES
 from .model import DependencyFinding
+from .scan_control import checkpoint
 from .secrets import redact_credentials
-from .tool_files import ToolError, tools_dir, verified_tool
+from .tool_files import ToolError, _digest, analyzer_roots, tools_dir, verified_tool
 from .tool_rules import ToolRun
 from .tool_runner import run_json
 from .ubuntu_osv import compact_response, ubuntu_chunks
@@ -198,18 +198,22 @@ def _result(data, packages, context=None):
             ordered = sorted(ids, key=lambda identifier: (not identifier.startswith("CVE-"), identifier))
             label = ordered[0]
             alternatives = ", ".join(ordered[1:5])
-            source_count = f" Эта версия указана в {len(locations)} файлах." if len(locations) > 1 else ""
             alias_note = f" Другие идентификаторы — {alternatives}." if alternatives else ""
             severity_note = " Уровень в записи OSV не указан." if severity is None else ""
             shown_name = redact_credentials(name)
             shown_version = redact_credentials(version)
             facts = tuple(sorted((context or {}).get(key, ())))
+            safe_locations = tuple(redact_credentials(location) for location in locations)
+            evidence_kind = next((kind for kind in ("lock", "container", "host") if kind in facts), None)
             findings.append(DependencyFinding(
                 "OSV-" + label, severity or "medium", locations[0], 1,
-                f"{shown_name} {shown_version} ({eco}) совпадает с записью {label}.{alias_note}{source_count}{severity_note}",
+                f"{shown_name} {shown_version} ({eco}) совпадает с записью {label}.{alias_note}{severity_note}",
                 "Проверь запись OSV, обнови пакет до исправленной версии и повтори сканирование.",
-                eco, shown_name, shown_version, tuple(redact_credentials(location) for location in locations),
+                eco, shown_name, shown_version, safe_locations,
                 facts, _fixed_versions(entries, ids, eco, name) if facts else (), sources=("osv",),
+                evidence_locations=(
+                    tuple((evidence_kind, location) for location in safe_locations) if evidence_kind else ()
+                ),
             ))
     return findings, len(reported)
 
@@ -233,7 +237,7 @@ def _database(cache, ecosystem, now):
     with archive.open("rb") as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             raise ValueError("database changed while opening")
-        digest = file_digest(stream, "sha256").hexdigest()
+        digest = _digest(stream)
     if digest != meta.get("sha256") or archive.lstat().st_mtime_ns != info.st_mtime_ns:
         raise ValueError("database digest mismatch")
     try:
@@ -244,6 +248,28 @@ def _database(cache, ecosystem, now):
         return updated.date().isoformat(), age <= timedelta(days=_FRESH_DAYS)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return "unknown", False
+
+
+def database_caches():
+    configured = os.environ.get("AIDEFENDER_OSV_CACHE")
+    if configured:
+        return (Path(configured),)
+    return tuple(root / "osv" / "cache" for root in analyzer_roots(tools_dir()))
+
+
+def available_database(family, now):
+    fallback = None
+    for cache in database_caches():
+        checkpoint()
+        try:
+            date, fresh = _database(cache, family, now)
+        except (OSError, ValueError):
+            continue
+        if fresh:
+            return cache, date, fresh
+        if date != "unknown" and fallback is None:
+            fallback = cache, date, fresh
+    return fallback
 
 
 def _os_package(eco, name, version):
@@ -412,10 +438,8 @@ def analyze_packages(packages, *, skipped=0, progress=None, context=None):
         exe = verified_tool("osv")
     except ToolError as error:
         return ToolRun("osv", "incomplete", 0, reason=str(error)), []
-    configured = os.environ.get("AIDEFENDER_OSV_CACHE")
-    cache = Path(configured) if configured else tools_dir() / "osv" / "cache"
     now = datetime.now(timezone.utc)
-    available = set()
+    available = {}
     stale = False
     missing = False
     details = []
@@ -423,14 +447,11 @@ def analyze_packages(packages, *, skipped=0, progress=None, context=None):
     for ecosystem in sorted({key[0] for key in packages}):
         family = ecosystem.partition(":")[0]
         if family not in catalogues:
-            try:
-                catalogues[family] = _database(cache, family, now)
-            except (OSError, ValueError):
-                catalogues[family] = None
+            catalogues[family] = available_database(family, now)
         info = catalogues[family]
         if info is not None:
-            date, fresh = info
-            available.add(ecosystem)
+            cache, date, fresh = info
+            available[ecosystem] = cache
             details.append(ecosystem + ": " + date)
             stale |= not fresh
         else:
@@ -438,15 +459,15 @@ def analyze_packages(packages, *, skipped=0, progress=None, context=None):
             missing = True
     if not available:
         return ToolRun("osv", "incomplete", 0, reason="osv_database", details=tuple(details)), []
-    checked = {key: locations for key, locations in packages.items() if key[0] in available}
-    ubuntu = {key: locations for key, locations in checked.items() if key[0].startswith("Ubuntu:")}
-    other = {key: locations for key, locations in checked.items() if key not in ubuntu}
+    groups = defaultdict(dict)
+    for key, locations in packages.items():
+        ecosystem = key[0]
+        if ecosystem in available:
+            groups[available[ecosystem], ecosystem.startswith("Ubuntu:")][key] = locations
     findings = []
     count = 0
     query_reason = ""
-    for selected, needs_projection in ((ubuntu, True), (other, False)):
-        if not selected:
-            continue
+    for (cache, needs_projection), selected in groups.items():
         try:
             if needs_projection:
                 matched, scanned, issue = _ubuntu_results(exe, cache, selected)

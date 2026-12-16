@@ -48,7 +48,8 @@ class Scan:
 
 def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
                  progress: Callable[[int, int], None] | None = None, extended: bool = False,
-                 tool_progress: Callable[[str, int], None] | None = None, local_analyzers: bool = False) -> Scan:
+                 tool_progress: Callable[[str, int], None] | None = None, local_analyzers: bool = False,
+                 remaining_paths: set[str] | None = None) -> Scan:
     from .config import scan_config
     from .project_risk import scan_project_risk
     from .route_review import ProjectRoutes
@@ -166,6 +167,8 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
                         images.add(path, relative, info) if local_analyzers else is_image_archive(path, info)
                     )
                     deployment.archive(path, relative, info, image=image)
+                    if remaining_paths is not None:
+                        remaining_paths.discard(relative)
                     result.scanned += 1
                     if progress is not None:
                         progress(result.scanned, len(result.findings))
@@ -241,6 +244,8 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
                 findings = engine(relative, source)
                 if not record(findings):
                     return result
+            if remaining_paths is not None:
+                remaining_paths.discard(relative)
             if progress is not None:
                 progress(result.scanned, len(result.findings))
 

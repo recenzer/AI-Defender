@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Build a native Finder application with bundled CPython and Tcl/Tk."""
+import os
 import platform
 from pathlib import Path
 import subprocess
@@ -28,7 +29,8 @@ analysis = Analysis(
     excludes=["pip", "setuptools", "PyInstaller", "unittest"],
 )
 app = EXE(PYZ(analysis.pure), analysis.scripts, [], exclude_binaries=True, name="AI-Defender",
-          console=False, argv_emulation=False, target_arch=platform.machine())
+          console=False, argv_emulation=False, target_arch=platform.machine(),
+          codesign_identity=os.environ.get("AIDEFENDER_MAC_SIGN_IDENTITY"))
 bundle = COLLECT(app, analysis.binaries, analysis.datas, name="AI-Defender")
 BUNDLE(bundle, name="AI-Defender.app", icon=str(icon), bundle_identifier="io.github.recenzer.ai-defender",
        version=__version__, info_plist={"CFBundleShortVersionString": __version__,

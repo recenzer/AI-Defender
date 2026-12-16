@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import re
 
 from .guidance_ru import _DETAILS, _LEVEL, _SERVER_DETAILS, _SERVER_ISSUES
+from .image_audit import coalesce_dependencies
 from .model import DependencyFinding, SEVERITY
 from .scan import Scan
 from .secrets import redact_credentials
@@ -84,6 +85,56 @@ class DependencyGroup(ReportGroup):
     __slots__ = ()
 
 
+_DEPENDENCY_OBSERVATIONS = {
+    "lock": "Версия в lock-файле или списке фиксированных зависимостей",
+    "image": "Пакет в сохранённом образе",
+    "container": "Установленный системный пакет в наблюдавшемся контейнере",
+    "host": "Установленный системный пакет на сервере по SSH",
+}
+
+
+def _dependency_evidence(item):
+    return "".join(
+        "\n" + label + " · " + ", ".join(sorted({_show_path(path) for source, path in item.evidence_locations
+                                                  if source == kind}))
+        for kind, label in _DEPENDENCY_OBSERVATIONS.items()
+        if any(source == kind for source, _ in item.evidence_locations)
+    )
+
+
+def compare_cve_evidence(project, running):
+    """Match findings only after the user associates the two scans."""
+    def by_identity(items, kinds):
+        matches = {}
+        for item in items:
+            if not isinstance(item, DependencyFinding) or not any(kind in kinds for kind, _ in item.evidence_locations):
+                continue
+            cve = item.rule.removeprefix("OSV-").removeprefix("TRIVY-")
+            if not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", cve):
+                continue
+            if any("[redacted" in value for value in (item.package, item.version)):
+                continue
+            matches.setdefault((cve, item.ecosystem, item.package, item.version), []).append(item)
+        return matches
+
+    from_project = by_identity(project, {"lock", "image"})
+    from_running = by_identity(running, {"container"})
+    blocks = [
+        "Совпадения CVE между проектом и Docker\n"
+        "Источники сопоставлены по выбранной связи проекта с сервером и по точному совпадению CVE, экосистемы, "
+        "пакета и версии. Происхождение запущенного образа этим сравнением не проверялось."
+    ]
+    matched = from_project.keys() & from_running.keys()
+    for key in sorted(matched):
+        items = coalesce_dependencies([*from_project[key], *from_running[key]])
+        group = _dependency_group(items)
+        identity = key[0]
+        blocks.append(DependencyGroup(group.label, f"{identity} · {group.caption}", group.rows, group.full))
+    if not matched:
+        blocks.append("В полученных результатах совпадений по этим признакам нет. Проверь покрытие в обоих отчётах.")
+    return tuple(blocks)
+
+
 def _dependency_group(items):
     first = items[0]
     severity = max((item.severity for item in items), key=SEVERITY.__getitem__)
@@ -103,6 +154,10 @@ def _dependency_group(items):
         relationship = " · ".join(filter(None, (relationship, "dev в npm")))
     caption = f"{short_name} {short_version} · {count} · {_LEVEL[severity]}"
     compact_source = {"Образ и lock-файл": "Образ + lock", "Lock-файл": "Lock"}.get(source, source)
+    for kind, observed in (("container", "Контейнер"), ("host", "Пакеты по SSH")):
+        if kind in facts:
+            compact_source = " + ".join(filter(None, (compact_source, observed)))
+            source = " · ".join(filter(None, (source, observed)))
     fix_hint = ""
     if len(fixed) == 1:
         version_hint = fixed[0] if len(fixed[0]) <= 16 else fixed[0][:15] + "…"
@@ -118,13 +173,15 @@ def _dependency_group(items):
     if context:
         label += "\n" + context
     rows = tuple(f"{item.rule.removeprefix('OSV-').removeprefix('TRIVY-')} · {_LEVEL[item.severity]}\n"
-                 + ", ".join(_show_path(path) for path in (item.locations or (item.path,)))
+                 + (_dependency_evidence(item).lstrip("\n")
+                    or ", ".join(_show_path(path) for path in (item.locations or (item.path,))))
                  + ("\nИсточники · " + _sources(item) if item.sources else "")
                  + ("\nВерсии с исправлением · " + ", ".join(item.fixed_versions) if item.fixed_versions else "")
                  for item in items)
     full = tuple(_finding_text(item, ", ".join(_show_path(path) for path in (item.locations or (item.path,))), _DETAILS)
                  + ("\nВерсии с исправлением · " + ", ".join(item.fixed_versions) if item.fixed_versions else "")
                  for item in items)
+    full = tuple(block + _dependency_evidence(item) for block, item in zip(full, items))
     if context:
         full = (label, *full)
     return DependencyGroup(label, caption, rows, full)
@@ -150,8 +207,20 @@ def _report(scan: Scan, *, fold_dependencies=False) -> tuple[str, str, str | tup
             gaps.append(f"Ошибок чтения или превышений лимитов {scan.errors}. Проверь доступ и размер проекта.")
         if scan.unread_content and not scan.input_gaps:
             gaps.append(f"Не удалось обработать файлов {scan.unread_content}. Проверь кодировку и размер.")
+        if scan.import_omitted:
+            gaps.append(f"Пропущено записей из внешних отчётов {scan.import_omitted}. "
+                        "Проверь формат и объём входных отчётов.")
         if gaps:
             details.append("\n".join(["Не удалось проверить", *gaps]))
+    if fold_dependencies:
+        missing = {name for name in ("osv", "trivy") if all(tool.name != name for tool in scan.tools)}
+        rows = []
+        if "osv" in missing:
+            rows.append("CVE в зависимостях проекта · подготовь OSV-Scanner и его локальные базы.")
+        if "trivy" in missing:
+            rows.append("CVE в сохранённых образах · подготовь Trivy и базу, затем проверь папку с архивом образа.")
+        if rows:
+            details.append("Проверки CVE не запускались\n" + "\n".join(rows))
     if scan.tools and scan.incomplete:
         details.append(tool_summary(scan.tools, heading="Покрытие проверки"))
     dependency_items = {}
@@ -259,6 +328,10 @@ def _report_server(report: ServerReport, target: ServerTarget | None = None, *, 
             rows.append("\n" + _finding_text(item, where, _SERVER_DETAILS))
         if check.tools:
             rows.append("\n" + tool_summary(check.tools))
+        if (fold_dependencies and name in {"ssh", "docker"} and not issue and check.containers != 0
+                and all(tool.name not in {"osv", "linux_inventory"} for tool in check.tools)):
+            rows.append("\nПроверка CVE установленных пакетов не запускалась. "
+                        "Подготовь OSV-Scanner и его локальные базы.")
         sections.append("\n".join(rows))
         sections.extend(_dependency_group(group) for group in groups.values())
     counts = f"Завершено {completed} из {selected}   ·   Замечаний {findings}"

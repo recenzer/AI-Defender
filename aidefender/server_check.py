@@ -369,7 +369,8 @@ def _host_package_results(target, port, identity):
         return [], (ToolRun("osv", "incomplete", 0, reason=str(error)),)
     except (_CaptureError, OSError, UnicodeError):
         return [], (ToolRun("osv", "incomplete", 0, reason="osv_linux_inventory"),)
-    run, matches = analyze_packages({key: {"Пакеты ОС по SSH"} for key in packages}, skipped=omitted)
+    run, matches = analyze_packages({key: {"Пакеты ОС по SSH"} for key in packages}, skipped=omitted,
+                                    context={key: {"host"} for key in packages})
     return matches, (run,)
 
 
@@ -431,7 +432,7 @@ def _docker_package_results(target, port, identity, containers):
     inventory = ToolRun("linux_inventory", "incomplete" if omitted else "completed", checked, details=tuple(sorted(notes)))
     if not packages:
         return [], (inventory,)
-    run, matches = analyze_packages(packages, skipped=omitted)
+    run, matches = analyze_packages(packages, skipped=omitted, context={key: {"container"} for key in packages})
     return matches, (inventory, run)
 
 

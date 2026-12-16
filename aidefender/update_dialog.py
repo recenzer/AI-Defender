@@ -11,6 +11,7 @@ from tkinter import ttk
 import webbrowser
 
 from . import __version__, updates
+from .desktop_display import scaled_pixels
 
 
 class UpdateManager:
@@ -38,8 +39,10 @@ class UpdateManager:
             self.panel.withdraw()
             self.panel.transient(self.root)
             self.panel.title("Обновления AI-Defender")
-            self.panel.geometry("460x340")
-            self.panel.minsize(360, 250)
+            width = min(scaled_pixels(self.root, 460), self.root.winfo_screenwidth())
+            height = min(scaled_pixels(self.root, 340), self.root.winfo_screenheight())
+            self.panel.geometry(f"{width}x{height}")
+            self.panel.minsize(min(scaled_pixels(self.root, 360), width), min(scaled_pixels(self.root, 250), height))
             self.panel.protocol("WM_DELETE_WINDOW", self.panel.withdraw)
             body = ttk.Frame(self.panel, padding=16)
             body.pack(fill="both", expand=True)
@@ -69,7 +72,7 @@ class UpdateManager:
         self.panel.deiconify()
         self.panel.lift()
 
-    def _run(self, task, completed, *, on_poll=None):
+    def _run(self, task, completed, *, on_poll=None, keep_running=False):
         result = SimpleQueue()
 
         def run():
@@ -90,7 +93,7 @@ class UpdateManager:
             self.timer = None
             completed(value, error)
 
-        Thread(target=run, daemon=on_poll is None).start()
+        Thread(target=run, daemon=on_poll is None and not keep_running).start()
         self.timer = self.root.after(70, poll)
 
     def check(self, *, automatic=False):
@@ -201,13 +204,37 @@ class UpdateManager:
         elif self.scan_running():
             message = "Дождись завершения проверки и нажми «Установить»."
         else:
-            try:
-                updates.launch_native(self.release, launcher)
-            except (OSError, updates.UpdateError, subprocess.SubprocessError):
-                message = "Не удалось открыть обновление. Проверь доступ к папке программы и попробуй ещё раз."
-            else:
-                self.root.destroy()
-                return
+            release = self.release
+            self.status.configure(text="Запускаю новую версию…")
+            self.close_button.configure(state="disabled")
+            self.panel.protocol("WM_DELETE_WINDOW", self.panel.bell)
+            self.panel.grab_set()
+
+            def activate():
+                try:
+                    updates.launch_native(release, launcher)
+                except (OSError, updates.UpdateError, subprocess.SubprocessError):
+                    shutil.rmtree(launcher.parent, ignore_errors=True)
+                    raise
+
+            def activated(_, error):
+                if error is None:
+                    self.root.destroy()
+                    return
+                self.panel.grab_release()
+                self.close_button.configure(state="normal")
+                self.panel.protocol("WM_DELETE_WINDOW", self.panel.withdraw)
+                message = {
+                    "startup": "Новая версия не открылась. Можно продолжить в текущей версии.",
+                    "busy": "Обновление уже выполняется в другом окне или из той же папки.",
+                }.get(error, "Не удалось открыть обновление. Проверь доступ к папке программы и попробуй ещё раз.")
+                if error.startswith("recovery:"):
+                    message = "Не удалось вернуть предыдущий AppImage. Папка восстановления:\n" + error[9:]
+                self.status.configure(text=message)
+                self.action.configure(text="Установить", command=self._install, state="normal")
+
+            self._run(activate, activated, keep_running=True)
+            return
         shutil.rmtree(launcher.parent, ignore_errors=True)
         self.status.configure(text=message)
         self.action.configure(text="Установить", command=self._install, state="normal")

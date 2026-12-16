@@ -1,6 +1,6 @@
 # Desktop release verification
 
-## Build a verified candidate in one command
+## Build verified desktop packages
 
 On Windows x64, run `py -3.12 -B scripts/build.py`. On Ubuntu 24.04 x86-64, run
 `python3.12 -B scripts/build.py` after installing the Linux prerequisites below.
@@ -8,7 +8,7 @@ The script builds the package for its current OS. It installs the pinned build
 tools into a temporary Python environment, builds from the committed revision,
 runs the matching release verifier, and prints the directory of verified files.
 It does not publish to GitHub. Windows verification also needs Git and Node.js
-24+ on PATH.
+24+ on PATH. Pass `--installer` for the public package format, or omit it to build the portable archive. See [the platform requirements](#build-a-native-installer).
 
 Use `--output` to choose a new output directory, `--use-current-env` with an
 existing pinned build environment, or `--wheelhouse` with local copies of the
@@ -44,7 +44,7 @@ version="$(.venv/bin/python -B -m aidefender --version)"
 .venv/bin/python -B scripts/verify_linux.py "$work/release/AI-Defender-$version-linux-x86_64.tar.gz"
 ```
 
-The archive contains both native launchers, the bundled Python and Tk runtime, the source revision, and a separate SHA-256 manifest. The verifier extracts it and checks exit codes, JSON, and rule coverage with Python absent from PATH. Add `--desktop` to verify that the desktop launcher opens its main window. Install `xdotool` and use an X11 display or run the verifier under `xvfb-run -a`. On WSL2 with WSLg, run `./AI-Defender` from the extracted directory and check a project on the Windows drive. The website check needs system Node.js 24+. SSH and Docker need Linux OpenSSH. The Windows-only external analyzer binaries and advisory databases are prepared separately.
+The archive contains both native launchers, the bundled Python and Tk runtime, the source revision, and a separate SHA-256 manifest. The verifier extracts it and checks exit codes, JSON, and rule coverage with Python absent from PATH. Add `--desktop` to verify that the desktop launcher opens its main window. Install `xdotool` and use an X11 display or run the verifier under `xvfb-run -a`. On WSL2 with WSLg, run `./AI-Defender` from the extracted directory and check a project on the Windows drive. The website check needs system Node.js 24+. SSH and Docker need Linux OpenSSH. The desktop can download its native analyzers and advisory databases on first extended scan. The public AppImage bundles Node.js, while this portable archive expects a separately available Node.js for the website check.
 
 The Linux archive workflow builds the selected commit on pull requests and manual runs. It tests the same archive on Debian 12, Debian 13, Ubuntu 24.04, Fedora 45 and Arch Linux before making the verified candidate available as a workflow artifact. [Linux release workflow](../.github/workflows/linux-release.yml)
 
@@ -141,7 +141,7 @@ python -I -B scripts/prepare_local_analyzers.py --source 'C:\Reviewed' --output 
 Copy-Item -LiteralPath scripts\PREVIEW.txt -Destination dist\extended-preview\AI-Defender\LOCAL-ANALYZERS-PREVIEW.txt
 ```
 
-Keep the tools and caches outside project-controlled paths. Use a fresh cache for refresh, then replace the bundle's `tools\trivy\cache\db` with the verified `cache\db` while the application is closed. Source CLI users opt in with `scan --local-analyzers`. The desktop and the bundled CLI auto-enable the analyzers when prepared. Trivy uses local archive input, offline scanning and an in-memory analysis cache. The Java lookup DB is separate and is not included in this preview. [Air-gap options](https://trivy.dev/docs/latest/guide/advanced/air-gap/)
+Keep the tools and caches outside project-controlled paths. Use a fresh cache for refresh, then replace the bundle's `tools\trivy\cache\db` with the verified `cache\db` while the application is closed. Source CLI users opt in with `scan --local-analyzers`. The desktop uses prepared analyzers in extended mode. The CLI enables the optional analyzers with `--local-analyzers` or when its existing packaged defaults apply. Explicit flags make CLI and CI runs reproducible. Trivy uses local archive input, offline scanning and an in-memory analysis cache. The Java lookup DB is separate and is not included in this preview. [Air-gap options](https://trivy.dev/docs/latest/guide/advanced/air-gap/)
 
 To run the native tests, set `AIDEFENDER_TOOLS_DIR` to the prepared `tools` directory and `AIDEFENDER_TEST_LOCAL_ANALYZERS=1`. Then run `python -B -X utf8 -m unittest discover -s tests -p test_local_analyzers.py -v`.
 
@@ -152,13 +152,21 @@ build first, then packages it with a hash-pinned Node.js executable and its
 license. Windows requires NSIS 3.11 (`makensis` on PATH or
 `AIDEFENDER_MAKENSIS` pointing to it). macOS uses the system `hdiutil`.
 Linux builds the AppImage with pinned AppImageKit executables. The packaging
-step needs HTTPS access and keeps downloads in temporary storage.
+step needs HTTPS access and keeps downloads in temporary storage. Windows Setup offers per-user PATH registration for the CLI. AppImage and the installed macOS application make the same offer at first interactive launch. The macOS executable accepts `--cli` when invoked from a terminal.
 
 The installers workflow tests Setup in a disposable Windows profile, mounts and
 copies the DMG before opening the app on both Mac architectures, and runs the same
 AppImage in Debian, Ubuntu, Fedora and Arch containers without system Node.
-AppImage uses the release page for updates. The macOS app and Windows setup
-require standard platform trust confirmation when applicable.
+The verifier routes the generated installers through the update manager's asset selection and SHA-256 checks before exercising them. On the public builds, Windows opens Setup, Linux replaces the current AppImage, and macOS opens the DMG for installation in Finder. The macOS app and Windows installer may require platform trust confirmation.
+
+## Build with a publisher signature
+
+The local installer build can use a publisher identity already configured on the build host. Only trusted maintainer environments should have access to signing keys.
+
+- Windows uses SignTool from the Windows SDK. Configure `AIDEFENDER_WINDOWS_CERT_THUMBPRINT` with the certificate thumbprint from the current user's certificate store. The build signs and verifies Setup and both application launchers. Set `AIDEFENDER_SIGNTOOL` if SignTool is outside PATH, and `AIDEFENDER_WINDOWS_TIMESTAMP_URL` to choose another timestamp service.
+- macOS uses the macOS keychain. Set `AIDEFENDER_MAC_SIGN_IDENTITY` to the Developer ID Application identity and `AIDEFENDER_MAC_NOTARY_PROFILE` to a previously configured `notarytool` keychain profile. The build signs the app and DMG, submits the DMG for notarization and validates the stapled ticket before producing its checksum.
+
+Run `scripts/build.py --installer` on each target platform. An unsuccessful signing or notarization command aborts the configured build. The default workflow on public pull requests runs without publisher credentials. [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/using-signtool-to-sign-a-file) · [Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
 
 ## Publish a stable release
 

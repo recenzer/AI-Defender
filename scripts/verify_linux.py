@@ -26,6 +26,7 @@ def check_desktop(launcher, scratch, clean, version):
     env = {key: value for key, value in clean.items() if not key.startswith("XDG_")}
     env["HOME"] = str(home)
     env["AIDEFENDER_NO_UPDATE_CHECK"] = "1"
+    env["AIDEFENDER_NO_CLI_SETUP"] = "1"
     if "XAUTHORITY" not in env:
         env["XAUTHORITY"] = str(Path.home() / ".Xauthority")
     title = "^AI-Defender " + re.escape(version) + "$"

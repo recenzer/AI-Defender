@@ -110,6 +110,13 @@ def tools_dir() -> Path:
     return bundled_tools_dir()
 
 
+def analyzer_roots(primary=None):
+    primary = tools_dir() if primary is None else primary
+    if "AIDEFENDER_TOOLS_DIR" in os.environ or not getattr(sys, "frozen", False):
+        return (primary,)
+    return tuple(dict.fromkeys((primary, bundled_tools_dir())))
+
+
 def platform_tool(key: str) -> ToolFile:
     tool = {**TOOLS, **SITE_FILES, **LOCAL_FILES, "osv": OSV_FILE}[key]
     if key == "node":
@@ -139,16 +146,22 @@ def verified_tool(key: str) -> Path:
             embedded = contents / "Resources" / "site" / tool.filename
             if embedded.parent.is_dir():
                 return _verified_path(embedded, key, tool)
-    base = bundled_tools_dir() if key in SITE_FILES else tools_dir()
-    if key == "csp" and not (base / tool.filename).is_file():
-        base = bundled_tools_dir()
-    if key == "osv" or key in LOCAL_FILES:
-        base /= key
-    elif key in SITE_FILES:
-        base /= "site"
-    if not base.is_absolute() or ".." in base.parts or base.drive.startswith("\\\\"):
-        raise ToolError("untrusted")
-    return _verified_path(base / tool.filename, key, tool)
+    roots = (bundled_tools_dir(),) if key in SITE_FILES else analyzer_roots()
+    failure = None
+    for root in roots:
+        base = root
+        if key == "osv" or key in LOCAL_FILES:
+            base /= key
+        elif key in SITE_FILES:
+            base /= "site"
+        try:
+            if not base.is_absolute() or ".." in base.parts or base.drive.startswith(("\\\\", "//")):
+                raise ToolError("untrusted")
+            return _verified_path(base / tool.filename, key, tool)
+        except ToolError as error:
+            if failure is None or str(failure) == "missing":
+                failure = error
+    raise failure
 
 
 def verified_system_site_node() -> Path:
@@ -175,7 +188,8 @@ def _verified_path(path: Path, key: str, tool: ToolFile) -> Path:
 
             asset = current_assets()[key]
             directory = ".macos-assets" if sys.platform == "darwin" else ".analyzer-assets"
-            archive = tools_dir() / directory / asset.url.rsplit("/", 1)[1]
+            base = path.parent.parent if key == "osv" or key in LOCAL_FILES else path.parent
+            archive = base / directory / asset.url.rsplit("/", 1)[1]
             if any(is_link(parent.lstat()) for parent in archive.parents):
                 raise ToolError("untrusted")
             with archive_binary(archive, asset) as (source, size):

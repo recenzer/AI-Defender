@@ -148,7 +148,8 @@ class LocalAuditTests(unittest.TestCase):
         self.assertTrue(result.incomplete)
         self.assertEqual({tool.name: tool.status for tool in result.tools},
                          {"zizmor": "incomplete", "trivy": "incomplete", "deployment": "completed"})
-        with patch("aidefender.image_audit.verified_tool", return_value=self.root / "empty-tools" / "trivy.exe"):
+        with patch.dict(os.environ, {"AIDEFENDER_TOOLS_DIR": str(self.root / "empty-tools")}), \
+                patch("aidefender.image_audit.verified_tool", return_value=self.root / "empty-tools" / "trivy.exe"):
             result = scan_project(self.root, local_analyzers=True)
         self.assertEqual(next(tool.reason for tool in result.tools if tool.name == "trivy"), "trivy_database")
 

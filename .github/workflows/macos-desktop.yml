@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_setup:
-        description: Download and verify the desktop analyzer pack on both Macs
+        description: Download and verify the Composer analyzer on both Macs
         type: boolean
         default: false
 
@@ -52,7 +52,8 @@ jobs:
           test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
           python -B -c 'import tkinter; print("Tk", tkinter.TkVersion)'
           launchctl setenv AIDEFENDER_NO_UPDATE_CHECK 1
-          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK' EXIT
+          launchctl setenv AIDEFENDER_NO_CLI_SETUP 1
+          trap 'launchctl unsetenv AIDEFENDER_NO_UPDATE_CHECK; launchctl unsetenv AIDEFENDER_NO_CLI_SETUP' EXIT
           python -B scripts/build.py --screenshot --output "$RUNNER_TEMP/ad-macos-release"
 
       - name: Store the verified ZIP and screenshot
@@ -73,7 +74,7 @@ jobs:
             test_desktop.NativeDesktop.test_extended_scan_prepares_only_after_consent_then_reuses_the_pack \
             test_desktop.NativeDesktop.test_update_button_is_only_visible_with_a_new_release
 
-      - name: Prepare the analyzer pack and verify Composer with network denied
+      - name: Prepare the Composer analyzer and verify it with network denied
         if: inputs.verify_setup == true
         env:
           PYTHONPATH: tests
@@ -82,22 +83,18 @@ jobs:
           export HOME="$(cd "$RUNNER_TEMP" && pwd -P)/ad-desktop-home"
           mkdir -p "$HOME"
           python -B - <<'PY'
-          from aidefender.analyzer_setup import install
-          install(lambda name: print(name, flush=True))
-          PY
-          AIDEFENDER_TOOLS_DIR="$(python -B - <<'PY'
+          from aidefender.analyzer_setup import Selection, install, plan
+          from aidefender.osv_scanner import available_database
           from aidefender.tool_files import managed_tools_dir, verified_tool
-          from aidefender.macos_tools import MAC_NAMES
-          from aidefender.analyzer_setup import _complete
-          from os import environ
-          directory = managed_tools_dir()
-          assert _complete(directory)
-          environ['AIDEFENDER_TOOLS_DIR'] = str(directory)
-          for key in MAC_NAMES:
-              verified_tool(key)
-          print(directory)
+          from datetime import datetime, timezone
+          import os
+
+          install(plan(Selection(("osv",), ("Packagist",))), lambda name: print(name, flush=True))
+          os.environ["AIDEFENDER_TOOLS_DIR"] = str(managed_tools_dir())
+          verified_tool("osv")
+          assert available_database("Packagist", datetime.now(timezone.utc))
           PY
-          )"
+          AIDEFENDER_TOOLS_DIR="$(python -B -c 'from aidefender.tool_files import managed_tools_dir; print(managed_tools_dir())')"
           export AIDEFENDER_TOOLS_DIR
           /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
             python -B -m unittest -v test_osv_scanner.DependencyIntegrationTests.test_composer_lock_with_extended_offline_cli
