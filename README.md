@@ -43,8 +43,8 @@ $cli = Join-Path $env:LOCALAPPDATA 'Programs\AI-Defender\aidefender-cli.exe'
 **Linux AppImage.** Для прямого запуска без настройки PATH выполни из папки с загруженным файлом:
 
 ```sh
-chmod +x AI-Defender-1.1.2-linux-x86_64.AppImage
-./AI-Defender-1.1.2-linux-x86_64.AppImage --cli scan "$HOME/projects/my-app" --strict
+chmod +x AI-Defender-1.2.0-linux-x86_64.AppImage
+./AI-Defender-1.2.0-linux-x86_64.AppImage --cli scan "$HOME/projects/my-app" --strict
 ```
 
 Без FUSE поставь `--appimage-extract-and-run` перед `--cli`. В подставляемых путях укажи свою папку проекта.
