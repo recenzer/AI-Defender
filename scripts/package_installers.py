@@ -1,7 +1,9 @@
 """Package an already verified desktop build as one native download."""
 import argparse
 from hashlib import file_digest
+import json
 import os
+import re
 from pathlib import Path
 import platform
 import shutil
@@ -84,6 +86,29 @@ def node_runtime(work, dest):
     (dest / "node").chmod(0o755)
 
 
+def sign_windows(*paths):
+    thumbprint = os.environ.get("AIDEFENDER_WINDOWS_CERT_THUMBPRINT")
+    if thumbprint is None:
+        return
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", thumbprint):
+        raise ValueError("Provide the Authenticode certificate thumbprint as 40 hexadecimal digits")
+    signtool = os.environ.get("AIDEFENDER_SIGNTOOL") or shutil.which("signtool")
+    if not signtool:
+        raise ValueError("Windows SDK SignTool was not found")
+    timestamp = os.environ.get("AIDEFENDER_WINDOWS_TIMESTAMP_URL", "http://timestamp.digicert.com")
+    call(signtool, "sign", "/sha1", thumbprint, "/fd", "SHA256", "/tr", timestamp, "/td", "SHA256", *paths)
+    for path in paths:
+        call(signtool, "verify", "/pa", "/tw", path)
+
+
+def mac_signing():
+    identity = os.environ.get("AIDEFENDER_MAC_SIGN_IDENTITY")
+    profile = os.environ.get("AIDEFENDER_MAC_NOTARY_PROFILE")
+    if (identity or profile) and (not identity or not identity.startswith("Developer ID Application: ") or not profile):
+        raise ValueError("A notarized installer requires a Developer ID Application identity and a notary profile")
+    return identity, profile
+
+
 def windows(work, artifact_dir, output):
     zip_path = artifact_dir / f"AI-Defender-{__version__}-windows-x64.zip"
     checksum = next(line.split("  ", 1)[0] for line in
@@ -97,6 +122,7 @@ def windows(work, artifact_dir, output):
     if not (payload / "AI-Defender.exe").is_file():
         raise ValueError("Windows launcher missing")
     node_runtime(work, payload / "tools" / "site")
+    sign_windows(payload / "AI-Defender.exe", payload / "aidefender-cli.exe")
     icon = work / "setup.ico"
     icon.write_bytes(windows_icon())
     compiler = os.environ.get("AIDEFENDER_MAKENSIS") or shutil.which("makensis")
@@ -105,10 +131,12 @@ def windows(work, artifact_dir, output):
     setup = output / f"AI-Defender-{__version__}-windows-x64-Setup.exe"
     call(compiler, f"/DPRODUCT_VERSION={__version__}", f"/DOUTPUT_FILE={setup}", f"/DSETUP_ICON={icon}",
          f"/DPAYLOAD={payload}", ROOT / "scripts/windows-installer.nsi")
+    sign_windows(setup)
     return setup
 
 
 def macos(work, artifact_dir, output):
+    identity, profile = mac_signing()
     arch = platform.machine()
     zip_path = artifact_dir / f"AI-Defender-{__version__}-macos-{arch}.zip"
     check_sidecar(zip_path)
@@ -116,13 +144,30 @@ def macos(work, artifact_dir, output):
     call("/usr/bin/ditto", "-x", "-k", zip_path, stage)
     check_revision(stage / "REVISION.txt")
     app = stage / "AI-Defender.app"
-    node_runtime(work, app / "Contents" / "Resources" / "site")
-    call("/usr/bin/codesign", "--force", "--sign", "-", app)
+    site = app / "Contents" / "Resources" / "site"
+    node_runtime(work, site)
+    if identity:
+        # Keep the original Node.js bytes so runtime verification can use the pinned digest.
+        call("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", "--sign", identity, app)
+    else:
+        call("/usr/bin/codesign", "--force", "--sign", "-", app)
     call("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
     (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
     dmg = output / f"AI-Defender-{__version__}-macos-{arch}.dmg"
     call("/usr/bin/hdiutil", "create", "-volname", "AI-Defender", "-srcfolder", stage,
          "-fs", "HFS+", "-format", "UDZO", dmg)
+    if identity:
+        call("/usr/bin/codesign", "--force", "--timestamp", "--sign", identity, dmg)
+        result = subprocess.run(
+            ["/usr/bin/xcrun", "notarytool", "submit", str(dmg), "--keychain-profile", profile,
+             "--wait", "--output-format", "json"],
+            check=True, capture_output=True, text=True, timeout=3600,
+        )
+        if json.loads(result.stdout).get("status") != "Accepted":
+            raise ValueError("Apple notarization did not accept the disk image")
+        call("/usr/bin/xcrun", "stapler", "staple", dmg)
+        call("/usr/bin/xcrun", "stapler", "validate", dmg)
+        call("/usr/bin/codesign", "--verify", dmg)
     call("/usr/bin/hdiutil", "verify", dmg)
     return dmg
 

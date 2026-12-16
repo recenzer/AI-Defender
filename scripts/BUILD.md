@@ -159,6 +159,15 @@ copies the DMG before opening the app on both Mac architectures, and runs the sa
 AppImage in Debian, Ubuntu, Fedora and Arch containers without system Node.
 The verifier routes the generated installers through the update manager's asset selection and SHA-256 checks before exercising them. On the public builds, Windows opens Setup, Linux replaces the current AppImage, and macOS opens the DMG for installation in Finder. The macOS app and Windows installer may require platform trust confirmation.
 
+## Build with a publisher signature
+
+The local installer build can use a publisher identity already configured on the build host. Only trusted maintainer environments should have access to signing keys.
+
+- Windows uses SignTool from the Windows SDK. Configure `AIDEFENDER_WINDOWS_CERT_THUMBPRINT` with the certificate thumbprint from the current user's certificate store. The build signs and verifies Setup and both application launchers. Set `AIDEFENDER_SIGNTOOL` if SignTool is outside PATH, and `AIDEFENDER_WINDOWS_TIMESTAMP_URL` to choose another timestamp service.
+- macOS uses the macOS keychain. Set `AIDEFENDER_MAC_SIGN_IDENTITY` to the Developer ID Application identity and `AIDEFENDER_MAC_NOTARY_PROFILE` to a previously configured `notarytool` keychain profile. The build signs the app and DMG, submits the DMG for notarization and validates the stapled ticket before producing its checksum.
+
+Run `scripts/build.py --installer` on each target platform. An unsuccessful signing or notarization command aborts the configured build. The default workflow on public pull requests runs without publisher credentials. [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/using-signtool-to-sign-a-file) · [Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+
 ## Publish a stable release
 
 Commit the version and changelog, then run **Native desktop installers** on
