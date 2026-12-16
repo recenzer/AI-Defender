@@ -102,7 +102,8 @@ def _inspect(display, name, size, read):
 
 
 class DeploymentAudit:
-    def __init__(self):
+    def __init__(self, remaining_paths=None):
+        self.remaining_paths = remaining_paths
         self.findings = {}
         self.inputs = 0
         self.omitted = False
@@ -189,6 +190,8 @@ class DeploymentAudit:
                 raise ValueError("linked build file")
             self._record(relative, _path(relative), info.st_size,
                          lambda amount: self._prefix(path, info, amount))
+            if self.remaining_paths is not None:
+                self.remaining_paths.discard(relative)
         except (OSError, ValueError):
             self.omitted = True
 
@@ -221,6 +224,8 @@ class DeploymentAudit:
                 else:
                     with _read_tar(stream) as archive:
                         self._tar(relative, archive, image=image)
+            if self.remaining_paths is not None:
+                self.remaining_paths.discard(relative)
         except (OSError, ValueError, EOFError, RuntimeError, NotImplementedError, tarfile.TarError, ToolError, zipfile.BadZipFile):
             self.omitted = True
 
