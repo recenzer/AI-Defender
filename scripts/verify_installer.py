@@ -111,6 +111,21 @@ def windows(installer, scratch, env, baseline):
                 if app.poll() is None:
                     app.terminate()
                     app.wait(timeout=10)
+
+        moved = scratch / "Moved AI-Defender"
+        try:
+            # A silent install leaves the optional first-time PATH checkbox unchecked.
+            nsis(installer, "/D", moved, scratch, env)
+            entries = current_path().split(";")
+            assert str(install) not in entries and entries.count(str(moved)) == 1
+            terminal = dict(env, PATH=env["PATH"] + ";" + os.path.expandvars(current_path()))
+            listing = command("where.exe", "aidefender-cli", cwd=scratch, env=terminal)
+            assert Path(listing.splitlines()[0]) == moved / "aidefender-cli.exe"
+        finally:
+            uninstaller = moved / "Uninstall.exe"
+            if uninstaller.is_file():
+                nsis(uninstaller, "_?", moved, scratch, env)
+        assert current_path() == original_path
     finally:
         uninstaller = install / "Uninstall.exe"
         if uninstaller.is_file():
