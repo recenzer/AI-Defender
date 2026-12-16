@@ -4,7 +4,7 @@
 
 ## Запуск через агента
 
-Отправь [ссылку на проверку текущего проекта](https://github.com/recenzer/AI-Defender/blob/main/SCAN_CURRENT_WORKSPACE.md) в чате агента с доступом к папке проекта и терминалу. Агент запустит расширенный скан и укажет, какие проверки удалось выполнить.
+Отправь [ссылку на проверку текущего проекта](https://github.com/recenzer/AI-Defender/blob/main/SCAN_CURRENT_WORKSPACE.md) в чате агента с доступом к папке проекта и терминалу. Агент запустит расширенный скан и укажет, какие проверки удалось выполнить. Для агентских сред с поддержкой Agent Skills доступен [скилл AI-Defender](skills/aidefender-scan/SKILL.md).
 
 ## Скачать и запустить
 
@@ -68,7 +68,7 @@ python -B -m aidefender scan "path/to/project" --extended --osv --local-analyzer
 
 - `--extended` подключает Ruff и Hadolint. `--osv` сверяет версии зависимостей с локальной базой. `--local-analyzers` подключает zizmor для GitHub Actions и Trivy для сохранённых образов. Утилиты и базы нужно подготовить заранее.
 - При `--strict` код `0` означает, что проверка завершилась без находок на заданном пороге, `1` означает, что порог достигнут, а `2` сообщает о неполной проверке или ошибке чтения. По умолчанию порог `high`. Его можно сменить через `--fail-on`.
-- Для GitHub Actions есть [пример workflow](examples/github-security-scan.yml). Экспорт для обработки доступен через `--format json` или `--format sarif`.
+- Для отчёта по изменениям PR в исходниках доступен [режим по списку изменённых файлов](ADVANCED.md#замечания-по-изменениям-в-pr). Для GitHub Actions есть [пример workflow](examples/github-security-scan.yml). Экспорт для обработки доступен через `--format json` или `--format sarif`.
 
 ## Документация
 

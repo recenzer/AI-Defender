@@ -83,6 +83,28 @@ BASELINE_RULES = frozenset("""
 
 
 class BaselineScanCliTests(unittest.TestCase):
+    def test_changed_files_scope_keeps_findings_on_selected_paths_and_full_coverage(self):
+        with TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            project = work / "project"
+            changed = "changed folder/.npmrc"
+            for name in (".npmrc", changed):
+                config = project / name
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text("strict-ssl=false\n", encoding="utf-8")
+            manifest = work / "paths"
+            manifest.write_bytes(changed.encode("utf-8") + b"\0")
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["scan", str(project), "--strict", "--changed-files", str(manifest),
+                               "--format", "json"])
+        self.assertEqual(status, 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["scope"], {"mode": "changed-files", "selected_paths": 1})
+        self.assertEqual(report["scanned"], 2)
+        self.assertEqual([item["path"] for item in report["findings"]], [changed])
+        self.assertFalse(report["incomplete"])
+
     def test_strict_scan_returns_every_baseline_rule_as_a_finding(self):
         # Repeated letters match the formats while keeping all credential samples synthetic.
         markers = (
