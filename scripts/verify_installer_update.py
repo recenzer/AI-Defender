@@ -73,7 +73,7 @@ def unix_cli(executable, scratch, env, shell):
         yield cli_version
     finally:
         with patch.dict(os.environ, shell_env, clear=True):
-            remove_unix_cli(home, shell)
+            remove_unix_cli(home)
         assert profile.read_bytes() == original
         assert not (home / ".local/bin/aidefender-cli").exists()
 

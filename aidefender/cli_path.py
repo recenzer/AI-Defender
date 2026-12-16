@@ -1,4 +1,5 @@
 """Offer an opt-in CLI command for per-user desktop installations."""
+import json
 import ntpath
 import os
 from pathlib import Path
@@ -11,6 +12,10 @@ from tempfile import NamedTemporaryFile
 
 _COMMAND = "aidefender-cli"
 _MARKER = "# AI-Defender CLI"
+_WRAPPER_HEADER = f"#!/bin/sh\n{_MARKER}\n".encode()
+_SHELL_CONFIGS = b"# AI-Defender shell configs: "
+_BASH_FILES = (".bash_profile", ".bash_login", ".profile", ".bashrc")
+_FISH_PATH = 'fish_add_path --append --path "$HOME/.local/bin"'
 _POSIX_PATH = (
     'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="${PATH:+$PATH:}$HOME/.local/bin" ;; esac'
 )
@@ -43,7 +48,7 @@ def _shell_files(home, shell):
     if shell == "fish":
         config = Path(os.environ.get("XDG_CONFIG_HOME", ""))
         directory = config if config.is_absolute() else home / ".config"
-        return [(directory / "fish/conf.d/ai-defender.fish", 'fish_add_path --append --path "$HOME/.local/bin"')]
+        return [(directory / "fish/conf.d/ai-defender.fish", _FISH_PATH)]
     if shell in {"sh", "dash", "ksh"}:
         return [(home / ".profile", _POSIX_PATH)]
     raise OSError("Unsupported login shell")
@@ -57,30 +62,50 @@ def _regular_contents(path):
     return path.read_bytes()
 
 
+def _recorded_shell_files(wrapper):
+    if not wrapper.startswith(_WRAPPER_HEADER + _SHELL_CONFIGS):
+        return {}
+    record = wrapper[len(_WRAPPER_HEADER) + len(_SHELL_CONFIGS):].partition(b"\n")[0]
+    try:
+        paths = json.loads(record)
+    except ValueError:
+        return {}
+    if not isinstance(paths, list):
+        return {}
+    files = {}
+    for path in (Path(value) for value in paths if isinstance(value, str) and "\0" not in value):
+        if path.is_absolute():
+            if path.name in (*_BASH_FILES, ".zshrc"):
+                files[path] = _POSIX_PATH
+            elif path.parts[-3:] == ("fish", "conf.d", "ai-defender.fish"):
+                files[path] = _FISH_PATH
+    return files
+
+
 def install_unix_cli(executable, home, shell):
     binary = home / ".local/bin" / _COMMAND
     current = _regular_contents(binary)
-    if os.path.lexists(binary) and not current.startswith(f"#!/bin/sh\n{_MARKER}\n".encode()):
+    if os.path.lexists(binary) and not current.startswith(_WRAPPER_HEADER):
         raise FileExistsError("An existing CLI command is not managed by the installer")
     visible = shutil.which(_COMMAND)
     if visible and (not binary.exists() or not os.path.samefile(visible, binary)):
         raise FileExistsError("An existing CLI command is already on PATH")
 
-    files = []
-    if str(binary.parent) not in os.get_exec_path():
-        files = _shell_files(home, shell)
-        for path, _ in files:
-            _regular_contents(path)
+    files = _shell_files(home, shell)
+    for path, _ in files:
+        _regular_contents(path)
 
     binary.parent.mkdir(parents=True, exist_ok=True)
     command = shlex.quote(str(executable))
     fallback = ('if [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi\n'
                 if sys.platform == "linux" else "")
-    script = f'#!/bin/sh\n{_MARKER}\n{fallback}exec {command} --cli "$@"\n'
-    _replace_file(binary, script.encode(), 0o755)
+    recorded = _recorded_shell_files(current) | dict(files)
+    configs = json.dumps([str(path) for path in recorded]).encode()
+    script = f'{fallback}exec {command} --cli "$@"\n'.encode()
+    _replace_file(binary, _WRAPPER_HEADER + _SHELL_CONFIGS + configs + b"\n" + script, 0o755)
 
     for path, line in files:
-        if _MARKER.encode() not in _regular_contents(path).splitlines():
+        if _shell_block(line) not in _regular_contents(path):
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("ab") as stream:
                 stream.write(_shell_block(line))
@@ -102,18 +127,22 @@ def _shell_block(line):
     return f"\n{_MARKER}\n{line}\n".encode()
 
 
-def remove_unix_cli(home, shell):
+def remove_unix_cli(home):
     binary = home / ".local/bin" / _COMMAND
-    files = dict(_shell_files(home, shell))
-    if shell == "bash":
-        files.update((home / name, _POSIX_PATH) for name in (".bash_profile", ".bash_login", ".profile"))
+    wrapper = b"" if binary.is_symlink() else _regular_contents(binary)
+    files = _recorded_shell_files(wrapper)
+    # Older wrappers did not record their shell files.
+    files.update((home / name, _POSIX_PATH) for name in (*_BASH_FILES, ".zshrc"))
+    files[home / ".config/fish/conf.d/ai-defender.fish"] = _FISH_PATH
+    files.update(_shell_files(home, "zsh"))
+    files.update(_shell_files(home, "fish"))
     for path, line in files.items():
         if not path.is_symlink() and path.is_file():
             original = _regular_contents(path)
             cleaned = original.replace(_shell_block(line), b"", 1)
             if cleaned != original:
                 _replace_file(path, cleaned, stat.S_IMODE(path.stat().st_mode))
-    if not binary.is_symlink() and _regular_contents(binary).startswith(f"#!/bin/sh\n{_MARKER}\n".encode()):
+    if wrapper.startswith(_WRAPPER_HEADER):
         binary.unlink()
 
 
@@ -133,11 +162,11 @@ def offer_unix_cli(root, *, force=False, remove=False):
     if messagebox.askyesno("AI-Defender в терминале", prompt, parent=root):
         import pwd
 
-        shell = Path(os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell).name
         try:
             if remove:
-                remove_unix_cli(home, shell)
+                remove_unix_cli(home)
             else:
+                shell = Path(os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell).name
                 install_unix_cli(executable, home, shell)
         except OSError:
             messagebox.showwarning(
@@ -164,7 +193,7 @@ def _windows_path_parts(value, directory, *, remove=False):
     return ";".join([*entries, directory])
 
 
-def configure_windows_cli_path(directory, *, remove):
+def configure_windows_cli_path(directory, *, remove=False, refresh=False):
     import ctypes
     import winreg
 
@@ -185,19 +214,23 @@ def configure_windows_cli_path(directory, *, remove):
         if kind not in {winreg.REG_EXPAND_SZ, winreg.REG_SZ}:
             raise OSError("Unknown PATH registry type")
         if remove:
-            if owned != directory:
+            if not owned or ntpath.normcase(owned) != ntpath.normcase(directory):
                 return
-            updated = _windows_path_parts(path, directory, remove=True)
+            updated = _windows_path_parts(path, owned, remove=True)
+            owner = ""
         else:
-            replacing = owned and owned != directory
-            base = _windows_path_parts(path, owned, remove=True) if replacing else path
+            owns_entry = owned and owned in path.split(";")
+            if refresh and (not owns_entry or ntpath.normcase(owned) == ntpath.normcase(directory)):
+                return
+            base = _windows_path_parts(path, owned, remove=True) if owns_entry else path
             updated = _windows_path_parts(base, directory)
-            if updated != base:
-                winreg.SetValueEx(install, "CLIPath", 0, winreg.REG_SZ, directory)
-            elif replacing:
-                winreg.DeleteValue(install, "CLIPath")
+            owner = directory if updated != base else ""
+            if owns_entry and owner:
+                updated = ";".join(directory if item == owned else item for item in path.split(";"))
         if updated != path:
             winreg.SetValueEx(environment, "Path", 0, kind, updated)
-        if remove:
+        if owner and owner != owned:
+            winreg.SetValueEx(install, "CLIPath", 0, winreg.REG_SZ, owner)
+        elif owned and not owner:
             winreg.DeleteValue(install, "CLIPath")
     ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 2000, None)

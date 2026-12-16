@@ -64,6 +64,7 @@ def windows(installer, scratch, env, baseline):
             return ""
 
     install = scratch / "Installed AI-Defender"
+    relocated = scratch / "Moved AI-Defender"
     original_path = current_path()
     cli = install / "aidefender-cli.exe"
     sentinel = install / "tools" / "user-data"
@@ -112,25 +113,24 @@ def windows(installer, scratch, env, baseline):
                     app.terminate()
                     app.wait(timeout=10)
 
-        moved = scratch / "Moved AI-Defender"
-        try:
-            # A silent install leaves the optional first-time PATH checkbox unchecked.
-            nsis(installer, "/D", moved, scratch, env)
-            entries = current_path().split(";")
-            assert str(install) not in entries and entries.count(str(moved)) == 1
-            terminal = dict(env, PATH=env["PATH"] + ";" + os.path.expandvars(current_path()))
-            listing = command("where.exe", "aidefender-cli", cwd=scratch, env=terminal)
-            assert Path(listing.splitlines()[0]) == moved / "aidefender-cli.exe"
-        finally:
-            uninstaller = moved / "Uninstall.exe"
-            if uninstaller.is_file():
-                nsis(uninstaller, "_?", moved, scratch, env)
-        assert current_path() == original_path
+        # A silent install leaves the optional first-time PATH checkbox unchecked.
+        nsis(installer, "/D", relocated, scratch, env)
+        entries = current_path().split(";")
+        assert str(install) not in entries and entries.count(str(relocated)) == 1
+        terminal = dict(env, PATH=env["PATH"] + ";" + os.path.expandvars(current_path()))
+        resolved = command("where.exe", "aidefender-cli",
+                           cwd=scratch, env=terminal).splitlines()
+        assert Path(resolved[0]) == relocated / "aidefender-cli.exe"
+        nsis(install / "Uninstall.exe", "_?", install, scratch, env)
+        assert current_path().split(";").count(str(relocated)) == 1
+        assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/AI-Defender.lnk").is_file()
     finally:
-        uninstaller = install / "Uninstall.exe"
-        if uninstaller.is_file():
-            nsis(uninstaller, "_?", install, scratch, env)
+        for directory in (relocated, install):
+            uninstaller = directory / "Uninstall.exe"
+            if uninstaller.is_file():
+                nsis(uninstaller, "_?", directory, scratch, env)
     assert not (install / "AI-Defender.exe").exists() and sentinel.is_file()
+    assert not (relocated / "AI-Defender.exe").exists()
     assert current_path() == original_path
 
 
