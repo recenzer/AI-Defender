@@ -117,10 +117,15 @@ def windows(installer, scratch, env, baseline):
         nsis(installer, "/D", relocated, scratch, env)
         entries = current_path().split(";")
         assert str(install) not in entries and entries.count(str(relocated)) == 1
-        terminal = dict(env, PATH=env["PATH"] + ";" + os.path.expandvars(current_path()))
-        resolved = command("where.exe", "aidefender-cli",
+        # Model a fresh terminal using the current registry PATH. Ignore transient
+        # entries inherited from the CI parent and Windows path aliases.
+        system = Path(env["SYSTEMROOT"]) / "System32"
+        terminal = dict(env, PATH=os.pathsep.join((str(system), os.path.expandvars(current_path()))))
+        resolved = command(system / "where.exe", "aidefender-cli.exe",
                            cwd=scratch, env=terminal).splitlines()
-        assert Path(resolved[0]) == relocated / "aidefender-cli.exe"
+        assert Path(resolved[0]).samefile(relocated / "aidefender-cli.exe"), resolved
+        assert command(system / "cmd.exe", "/D", "/C", "aidefender-cli", "--version",
+                       cwd=scratch, env=terminal) == __version__
         nsis(install / "Uninstall.exe", "_?", install, scratch, env)
         assert current_path().split(";").count(str(relocated)) == 1
         assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/AI-Defender.lnk").is_file()
