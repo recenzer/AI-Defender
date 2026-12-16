@@ -7,8 +7,11 @@ import os
 from pathlib import Path, PureWindowsPath
 import platform
 import re
+import secrets
 import select
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -34,6 +37,8 @@ _GITHUB_DOWNLOAD_HOSTS = {
 }
 _WINDOWS_SETUP = "windows-x64-Setup.exe"
 _LINUX_APPIMAGE = "linux-x86_64.AppImage"
+_APPIMAGE_READY = "AIDEFENDER_APPIMAGE_READY"
+_APPIMAGE_STARTUP_TIMEOUT = 30
 _NATIVE_FORMATS = {
     ("win32", "x86_64"): _WINDOWS_SETUP,
     ("linux", "x86_64"): _LINUX_APPIMAGE,
@@ -323,30 +328,98 @@ def launch_native(release: Release, installer: Path):
     if suffix == _WINDOWS_SETUP:
         launch_update(installer)
     elif suffix == _LINUX_APPIMAGE:
-        target = _appimage_target()
-        with TemporaryDirectory(prefix=".aidefender-update-", dir=target.parent) as temp:
-            stage = Path(temp)
-            image = stage / "update.AppImage"
-            shutil.copyfile(installer, image)
-            image.chmod(0o700)
-            backup = stage / "previous.AppImage"
-            if target.exists():
-                os.link(target, backup)
-            image.replace(target)
-            try:
-                launch_update(target)
-            except OSError:
-                if backup.exists():
-                    backup.replace(target)
-                else:
-                    target.unlink()
-                raise
+        process = _launch_appimage(installer)
         shutil.rmtree(installer.parent, ignore_errors=True)
+        return process
     else:
         subprocess.run(["/usr/bin/open", str(installer)], check=True, timeout=_TIMEOUT)
 
 
-def launch_update(executable: Path, *args: str) -> subprocess.Popen:
+def _appimage_ready_address(token: str) -> str:
+    return "\0aidefender-ready-" + token
+
+
+def report_appimage_ready() -> None:
+    token = os.environ.pop(_APPIMAGE_READY, "")
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+        try:
+            sender.sendto(b"ready", _appimage_ready_address(token))
+        except OSError:
+            pass
+
+
+def _wait_for_appimage(ready, process):
+    deadline = monotonic() + _APPIMAGE_STARTUP_TIMEOUT
+    while process.poll() is None and (remaining := deadline - monotonic()) > 0:
+        ready.settimeout(min(remaining, 0.1))
+        try:
+            if ready.recv(16) == b"ready" and process.poll() is None:
+                return
+        except TimeoutError:
+            continue
+    raise UpdateError("startup")
+
+
+def _launch_appimage(installer):
+    from fcntl import flock, LOCK_EX, LOCK_NB
+
+    target = _appimage_target()
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            flock(directory, LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            raise UpdateError("busy") from None
+        return _replace_appimage(installer, target)
+    finally:
+        os.close(directory)
+
+
+def _replace_appimage(installer, target):
+    stage = Path(mkdtemp(prefix=".aidefender-update-", dir=target.parent))
+    backup = stage / "previous.AppImage"
+    keep_backup = False
+    try:
+        image = stage / "update.AppImage"
+        shutil.copyfile(installer, image)
+        image.chmod(0o700)
+        token = secrets.token_hex(16)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:
+            ready.bind(_appimage_ready_address(token))
+            if target.exists():
+                os.link(target, backup)
+            image.replace(target)
+            process = None
+            try:
+                process = launch_update(target, appimage_ready=token)
+                _wait_for_appimage(ready, process)
+            except BaseException:
+                try:
+                    if process is not None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait(timeout=5)
+                        except (ProcessLookupError, subprocess.TimeoutExpired):
+                            pass
+                finally:
+                    try:
+                        if backup.exists():
+                            backup.replace(target)
+                        else:
+                            target.unlink(missing_ok=True)
+                    except OSError:
+                        keep_backup = True
+                        raise UpdateError(f"recovery:{stage}") from None
+                raise
+        return process
+    finally:
+        if not keep_backup:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def launch_update(executable: Path, *args: str, appimage_ready: str | None = None) -> subprocess.Popen:
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
     if sys.platform == "linux":
         if Path(env.get("APPDIR", "")).name.startswith("appimage_extracted_"):
@@ -358,7 +431,11 @@ def launch_update(executable: Path, *args: str) -> subprocess.Popen:
             env.pop("LD_LIBRARY_PATH", None)
         else:
             env["LD_LIBRARY_PATH"] = original
-    return subprocess.Popen([str(executable), *args], cwd=executable.parent, env=env)
+    env.pop(_APPIMAGE_READY, None)
+    if appimage_ready is not None:
+        env[_APPIMAGE_READY] = appimage_ready
+    return subprocess.Popen([str(executable), *args], cwd=executable.parent, env=env,
+                            start_new_session=appimage_ready is not None)
 
 
 def _wait_for_exit(pid):

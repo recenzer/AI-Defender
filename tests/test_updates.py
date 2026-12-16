@@ -5,6 +5,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
@@ -90,8 +91,8 @@ class PortableUpdates(unittest.TestCase):
                     patch.object(updates, "_open", return_value=BytesIO(json.dumps(doc).encode())):
                 self.assertEqual(updates.latest_release("1.9.9").filename, f"AI-Defender-1.10.0-{suffix}")
 
-    @unittest.skipIf(os.name == "nt", "AppImage replacement uses Linux file semantics")
-    def test_appimage_replacement_rolls_back_if_it_cannot_start(self):
+    @unittest.skipUnless(sys.platform == "linux", "AppImage replacement uses Linux sockets and processes")
+    def test_appimage_replacement_requires_a_readiness_signal(self):
         with TemporaryDirectory() as temp:
             work = Path(temp)
             current = work / "AI-Defender.AppImage"
@@ -102,18 +103,46 @@ class PortableUpdates(unittest.TestCase):
             image = stage / "AI-Defender-90.0.0-linux-x86_64.AppImage"
             image.write_bytes(b"new")
             release = updates.Release("90.0.0", image.name)
+            launch = updates.launch_update
+
+            def start_child(script):
+                def start(executable, *, appimage_ready):
+                    self.assertEqual(executable, current)
+                    self.assertEqual(executable.read_bytes(), b"new")
+                    backup, = work.glob(".aidefender-update-*/previous.AppImage")
+                    self.assertEqual(backup.read_bytes(), original)
+                    return launch(Path(sys.executable), "-c", script, appimage_ready=appimage_ready)
+                return start
+
             with patch.dict(os.environ, {"APPIMAGE": str(current)}), \
                     patch.object(updates, "_native_format", return_value=updates._LINUX_APPIMAGE):
                 with patch.object(updates, "launch_update", side_effect=OSError):
                     with self.assertRaises(OSError):
                         updates.launch_native(release, image)
                 self.assertEqual(current.read_bytes(), original)
-                with patch.object(updates, "launch_update") as launch:
-                    updates.launch_native(release, image)
+                for script in ("raise SystemExit(1)", "import time; time.sleep(20)"):
+                    with self.subTest(script=script), \
+                            patch.object(updates, "launch_update", side_effect=start_child(script)), \
+                            patch.object(updates, "_APPIMAGE_STARTUP_TIMEOUT", 1):
+                        with self.assertRaisesRegex(updates.UpdateError, "startup"):
+                            updates.launch_native(release, image)
+                        self.assertEqual(current.read_bytes(), original)
+                        self.assertEqual(list(work.glob(".aidefender-update-*")), [])
+                root = Path(__file__).resolve().parents[1]
+                ready_script = (f"import sys, time; sys.path.insert(0, {str(root)!r}); "
+                                "from aidefender.updates import report_appimage_ready; "
+                                "report_appimage_ready(); time.sleep(20)")
+                with patch.object(updates, "launch_update", side_effect=start_child(ready_script)):
+                    process = updates.launch_native(release, image)
+                try:
+                    self.assertIsNone(process.poll())
+                finally:
+                    process.terminate()
+                    process.wait(timeout=5)
                 self.assertEqual(current.read_bytes(), b"new")
                 self.assertTrue(os.access(current, os.X_OK))
                 self.assertFalse(image.exists())
-                launch.assert_called_once_with(current)
+                self.assertEqual(list(work.glob(".aidefender-update-*")), [])
 
     def test_missing_digest_or_unexpected_url_keeps_only_the_release_page(self):
         doc = metadata()

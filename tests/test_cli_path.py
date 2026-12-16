@@ -83,6 +83,11 @@ class CliPathTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=True,
             )
             self.assertEqual(result.stdout.splitlines(), ["--cli", "a b"])
+            cli_path.remove_unix_cli(home, "bash")
+            cli_path.remove_unix_cli(home, "bash")
+            self.assertEqual(profile.read_bytes(), original)
+            self.assertEqual((home / ".bashrc").read_bytes(), b"")
+            self.assertFalse((home / ".local/bin/aidefender-cli").exists())
 
     def test_existing_unmanaged_launcher_is_preserved(self):
         with TemporaryDirectory() as temp:

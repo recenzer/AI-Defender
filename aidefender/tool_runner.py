@@ -158,6 +158,14 @@ def _analyze(key, inputs):
         return _parse(key, records, files, directory)
 
 
+def project_tool(relative):
+    filename = PurePosixPath(relative).name.lower()
+    if filename.endswith((".py", ".pyw")):
+        return "ruff"
+    if filename == "dockerfile" or filename.startswith("dockerfile.") or filename.endswith(".dockerfile"):
+        return "hadolint"
+
+
 class ProjectTools:
     def __init__(self):
         self.items = {key: [] for key in MAX_INPUTS}
@@ -165,12 +173,8 @@ class ProjectTools:
         self.copied = 0
 
     def add(self, relative, data):
-        filename = PurePosixPath(relative).name.lower()
-        if filename.endswith((".py", ".pyw")):
-            key = "ruff"
-        elif filename == "dockerfile" or filename.startswith("dockerfile.") or filename.endswith(".dockerfile"):
-            key = "hadolint"
-        else:
+        key = project_tool(relative)
+        if key is None:
             return
         if len(self.items[key]) >= MAX_INPUTS[key] or self.copied + len(data) > MAX_BYTES:
             self.over_limit.add(key)

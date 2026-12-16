@@ -24,3 +24,4 @@ class DependencyFinding(Finding):
     locations: tuple[str, ...] = ()
     context: tuple[str, ...] = ()
     fixed_versions: tuple[str, ...] = ()
+    evidence_locations: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)

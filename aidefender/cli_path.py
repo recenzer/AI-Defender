@@ -77,24 +77,47 @@ def install_unix_cli(executable, home, shell):
     fallback = ('if [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi\n'
                 if sys.platform == "linux" else "")
     script = f'#!/bin/sh\n{_MARKER}\n{fallback}exec {command} --cli "$@"\n'
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=binary.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(script)
-            stream.close()
-            temporary.chmod(0o755)
-            temporary.replace(binary)
-        finally:
-            temporary.unlink(missing_ok=True)
+    _replace_file(binary, script.encode(), 0o755)
 
     for path, line in files:
         if _MARKER.encode() not in _regular_contents(path).splitlines():
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("ab") as stream:
-                stream.write(f"\n{_MARKER}\n{line}\n".encode())
+                stream.write(_shell_block(line))
 
 
-def offer_unix_cli(root, *, force=False):
+def _replace_file(path, content, mode):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.close()
+            temporary.chmod(mode)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _shell_block(line):
+    return f"\n{_MARKER}\n{line}\n".encode()
+
+
+def remove_unix_cli(home, shell):
+    binary = home / ".local/bin" / _COMMAND
+    files = dict(_shell_files(home, shell))
+    if shell == "bash":
+        files.update((home / name, _POSIX_PATH) for name in (".bash_profile", ".bash_login", ".profile"))
+    for path, line in files.items():
+        if not path.is_symlink() and path.is_file():
+            original = _regular_contents(path)
+            cleaned = original.replace(_shell_block(line), b"", 1)
+            if cleaned != original:
+                _replace_file(path, cleaned, stat.S_IMODE(path.stat().st_mode))
+    if not binary.is_symlink() and _regular_contents(binary).startswith(f"#!/bin/sh\n{_MARKER}\n".encode()):
+        binary.unlink()
+
+
+def offer_unix_cli(root, *, force=False, remove=False):
     from tkinter import messagebox
 
     executable = native_executable()
@@ -104,21 +127,23 @@ def offer_unix_cli(root, *, force=False):
     state = home / ".local/share/ai-defender/cli-path-choice"
     if not force and state.is_file():
         return
-    if messagebox.askyesno(
-        "AI-Defender в терминале",
-        "Добавить команду aidefender-cli в PATH текущего пользователя?\n\n"
-        "После этого команда будет доступна в новом терминале.", parent=root,
-    ):
+    prompt = ("Убрать команду aidefender-cli и добавленные программой строки из настроек оболочки?"
+              if remove else "Добавить команду aidefender-cli в PATH текущего пользователя?\n\n"
+              "После этого команда будет доступна в новом терминале.")
+    if messagebox.askyesno("AI-Defender в терминале", prompt, parent=root):
         import pwd
 
         shell = Path(os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell).name
         try:
-            install_unix_cli(executable, home, shell)
+            if remove:
+                remove_unix_cli(home, shell)
+            else:
+                install_unix_cli(executable, home, shell)
         except OSError:
             messagebox.showwarning(
                 "AI-Defender в терминале",
-                "Не удалось добавить команду. Проверь доступ к ~/.local/bin, настройки оболочки "
-                "и наличие другой команды aidefender-cli.", parent=root,
+                "Не удалось изменить настройку. Проверь доступ к ~/.local/bin и настройкам оболочки.",
+                parent=root,
             )
             return
     try:

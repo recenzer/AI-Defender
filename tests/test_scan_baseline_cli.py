@@ -100,10 +100,29 @@ class BaselineScanCliTests(unittest.TestCase):
                                "--format", "json"])
         self.assertEqual(status, 1)
         report = json.loads(output.getvalue())
-        self.assertEqual(report["scope"], {"mode": "changed-files", "selected_paths": 1})
+        self.assertEqual(report["scope"], {"mode": "changed-files", "selected_paths": 1, "uninspected_paths": 0})
         self.assertEqual(report["scanned"], 2)
         self.assertEqual([item["path"] for item in report["findings"]], [changed])
         self.assertFalse(report["incomplete"])
+
+    def test_strict_changed_files_reports_an_uninspected_binary(self):
+        with TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            project = work / "project"
+            project.mkdir()
+            (project / "unchanged.py").write_text("answer = 42\n", encoding="utf-8")
+            (project / "changed.bin").write_bytes(b"\0binary")
+            manifest = work / "paths"
+            manifest.write_bytes(b"changed.bin\0")
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["scan", str(project), "--strict", "--changed-files", str(manifest),
+                               "--format", "json"])
+        self.assertEqual(status, 2)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["incomplete"])
+        self.assertEqual(report["scope"]["uninspected_paths"], 1)
+        self.assertEqual(report["input_gaps"][0]["rule"], "SCAN.INPUT.SCOPE")
 
     def test_strict_scan_returns_every_baseline_rule_as_a_finding(self):
         # Repeated letters match the formats while keeping all credential samples synthetic.

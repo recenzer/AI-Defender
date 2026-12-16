@@ -148,6 +148,7 @@ def macos(work, artifact_dir, output):
     node_runtime(work, site)
     if identity:
         # Keep the original Node.js bytes so runtime verification can use the pinned digest.
+        call("/usr/bin/codesign", "--verify", "--strict", site / "node")
         call("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", "--sign", identity, app)
     else:
         call("/usr/bin/codesign", "--force", "--sign", "-", app)

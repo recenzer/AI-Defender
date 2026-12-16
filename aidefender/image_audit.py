@@ -12,7 +12,7 @@ from .fileio import is_link, read_regular
 from .image_archive import IMAGE_LIMIT, is_image_archive, stage_archive
 from .model import DependencyFinding, SEVERITY
 from .secrets import redact_credentials
-from .tool_files import ToolError, verified_tool
+from .tool_files import ToolError, analyzer_roots, verified_tool
 from .tool_rules import ToolRun
 from .tool_runner import run_json
 
@@ -55,6 +55,25 @@ def database_date(cache):
     return date
 
 
+def available_database(executable=None):
+    roots = [root / "trivy" / "cache" for root in analyzer_roots()]
+    if executable is not None:
+        roots.insert(0, executable.parent / "cache")
+    fallback = None
+    for cache in dict.fromkeys(roots):
+        try:
+            date = database_date(cache)
+        except ToolError:
+            continue
+        if datetime.now(timezone.utc) - date <= timedelta(days=MAX_DATABASE_AGE):
+            return cache, date
+        if fallback is None:
+            fallback = cache, date
+    if fallback is None:
+        raise ToolError("trivy_database")
+    return fallback
+
+
 def coalesce_dependencies(findings):
     """Combine the same advisory and exact package version while preserving source locations."""
     output = []
@@ -65,6 +84,9 @@ def coalesce_dependencies(findings):
             continue
         engine, advisory = item.rule.split("-", 1)
         item = replace(item, sources=tuple(sorted(set(item.sources) | {engine.lower()})))
+        if any("[redacted" in value for value in (item.package, item.version)):
+            output.append(item)
+            continue
         key = (item.ecosystem, item.package, item.version, advisory)
         existing = packages.get(key)
         if existing is None:
@@ -77,6 +99,7 @@ def coalesce_dependencies(findings):
         packages[key] = replace(preferred, path=paths[0], locations=paths, sources=sources, remediation=remediation,
                                 severity=max(existing.severity, item.severity, key=SEVERITY.__getitem__),
                                 context=tuple(sorted(set(existing.context + item.context))),
+                                evidence_locations=tuple(sorted(set(existing.evidence_locations + item.evidence_locations))),
                                 fixed_versions=tuple(sorted(set(existing.fixed_versions + item.fixed_versions)))[:6])
     return output + list(packages.values())
 
@@ -132,6 +155,7 @@ def _results(report, relative):
                     "TRIVY-" + identity, severity, relative, 1,
                     f"Trivy нашёл {identity} для {name} {version} в сохранённом образе.",
                     redact_credentials(fix), eco, name, version, (safe_path,), ("image",), versions,
+                    evidence_locations=(("image", safe_path),),
                 ))
         if not inspected:
             return findings, "trivy_no_inventory"
@@ -171,8 +195,7 @@ class ImageAudit:
         details = ()
         try:
             exe = verified_tool("trivy")
-            cache = exe.parent / "cache"
-            date = database_date(cache)
+            cache, date = available_database(exe)
             details = (date.date().isoformat(),)
             if datetime.now(timezone.utc) - date > timedelta(days=MAX_DATABASE_AGE):
                 reason = "trivy_stale"

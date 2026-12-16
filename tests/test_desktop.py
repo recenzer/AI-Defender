@@ -58,6 +58,35 @@ class DesktopReports(unittest.TestCase):
         self.assertIn("Пропущено по выбору", text)
         self.assertNotIn("INCOMPLETE", text)
 
+    def test_cve_comparison_keeps_observations_and_requires_exact_identity(self):
+        from aidefender.model import DependencyFinding
+
+        def hit(engine, kind, path, *, ecosystem="Debian:12", version="1.0", cve="CVE-2099-00101"):
+            return DependencyFinding(f"{engine}-{cve}", "high", path, 1, "Fixture", "Review",
+                                     ecosystem, "fixture", version, context=(kind,),
+                                     evidence_locations=((kind, path),))
+
+        project = (hit("OSV", "lock", "fixture.lock"), hit("TRIVY", "image", "fixture.tar"))
+        docker = (
+            hit("OSV", "container", "Контейнер app"),
+            hit("OSV", "container", "Контейнер different-version", version="1.1"),
+            hit("OSV", "container", "Контейнер different-ecosystem", ecosystem="Debian:11"),
+            hit("OSV", "container", "Контейнер different-cve", cve="CVE-2099-00102"),
+            hit("OSV", "host", "Пакеты ОС по SSH"),
+        )
+        scope, group = reports.compare_cve_evidence(project, docker)
+        self.assertIn("Происхождение запущенного образа этим сравнением не проверялось", scope)
+        self.assertEqual(len(group.rows), 1)
+        self.assertTrue(group.caption.startswith("CVE-2099-00101 · "))
+        for text in (group.rows[0], "\n".join(group.full)):
+            self.assertIn("CVE-2099-00101", text)
+            self.assertIn("lock-файле или списке фиксированных зависимостей · fixture.lock", text)
+            self.assertIn("сохранённом образе · fixture.tar", text)
+            self.assertIn("наблюдавшемся контейнере · Контейнер app", text)
+            self.assertNotIn("different-", text)
+            self.assertNotIn("Пакеты ОС по SSH", text)
+        self.assertIn("совпадений по этим признакам нет", reports.compare_cve_evidence(project, docker[1:])[-1])
+
     def test_only_selected_collectors_run_and_report_progress(self):
         for flags in ((True, False, False), (False, True, False), (False, False, True),
                       (False, True, True), (True, False, True), (True, True, False), (True, True, True)):
@@ -143,7 +172,7 @@ class NativeDesktop(unittest.TestCase):
         calls = []
         self.window.extended.set(True)
 
-        def prepare(progress):
+        def prepare(_setup, progress):
             calls.append("prepare")
             progress("ruff")
 
@@ -153,7 +182,11 @@ class NativeDesktop(unittest.TestCase):
 
         setup = self.desktop.analyzer_setup
         with TemporaryDirectory() as folder, \
-                patch.object(setup, "should_offer", side_effect=(True, False)), \
+                patch.object(setup, "enabled", return_value=True), \
+                patch.object(setup, "plan", side_effect=(
+                    setup.SetupPlan(("ruff",), (), False, 10_000_000, 20_000_000, 0),
+                    setup.SetupPlan((), (), False, 0, 0, 0),
+                )), \
                 patch.object(setup, "install", side_effect=prepare), \
                 patch.object(self.desktop.messagebox, "askyesno", return_value=True) as consent, \
                 patch.object(self.desktop, "scan_project", side_effect=scan):
@@ -436,6 +469,27 @@ class NativeDesktop(unittest.TestCase):
             self.root.update()
             self.assertEqual(win.clipboard_text, previous)
 
+    def test_save_uses_full_utf8_report_and_cancellation_preserves_file(self):
+        from aidefender.model import DependencyFinding
+
+        win = self.window
+        self.assertTrue(win.save.instate(["disabled"]))
+        finding = DependencyFinding("OSV-CVE-2099-00101", "high", "requirements.txt", 1, "Причина", "Обнови",
+                                    "PyPI", "fixture", "1.0")
+        win._display("Папка", *reports._report(Scan(scanned=1, findings=[finding]), fold_dependencies=True))
+        self.assertNotIn("OSV-CVE", win.report.get("1.0", "end"))
+        with TemporaryDirectory() as folder:
+            target = Path(folder, "отчёт.txt")
+            with patch.object(self.desktop.filedialog, "asksaveasfilename", return_value=str(target)):
+                win.save.invoke()
+            self.assertEqual(target.read_text(encoding="utf-8"), win.clipboard_text)
+            self.assertIn("OSV-CVE-2099-00101", win.clipboard_text)
+            self.assertIn("CVE в сохранённых образах", win.clipboard_text)
+            with patch.object(self.desktop.filedialog, "asksaveasfilename", return_value=""):
+                win.save.invoke()
+            self.assertEqual(list(Path(folder).iterdir()), [target])
+            self.assertEqual(target.read_text(encoding="utf-8"), win.clipboard_text)
+
     def test_dependency_groups_start_collapsed_expand_independently_and_copy_all(self):
         from aidefender.model import DependencyFinding
 
@@ -501,6 +555,41 @@ class NativeDesktop(unittest.TestCase):
         self.root.nametowidget(str(buttons[0])).invoke()
         self.assertIn("CVE-2099-00101", win.report.get("1.0", "end"))
         self.assertIn("Контейнер app", win.clipboard_text)
+
+    def test_server_can_compare_cve_evidence_after_confirmation(self):
+        from aidefender.model import DependencyFinding
+
+        win = self.window
+        project = DependencyFinding("TRIVY-CVE-2099-00101", "high", "saved.tar", 1, "Project", "Review",
+                                    "Debian:12", "fixture", "1.0", context=("image",),
+                                    evidence_locations=(("image", "saved.tar"),))
+        docker = DependencyFinding("OSV-CVE-2099-00101", "high", "Контейнер app", 1, "Docker", "Review",
+                                   "Debian:12", "fixture", "1.0", context=("container",),
+                                   evidence_locations=(("container", "Контейнер app"),))
+        with TemporaryDirectory() as folder, \
+                patch.object(self.desktop, "scan_project", return_value=Scan(scanned=1, findings=[project])):
+            win.start(Path(folder))
+            self.finish()
+            self.assertFalse(win.correlate.winfo_ismapped())
+        win.tabs.select(win.site)
+        self.root.update()
+        win.remote_option.invoke()
+        win.ssh_value.set("deploy@fixture")
+        collected = ServerReport(None, Check(), Check((docker,), containers=1))
+        with patch.object(self.desktop, "check_server", return_value=collected):
+            win.site_button.invoke()
+            self.finish()
+        self.assertTrue(win.correlate.winfo_ismapped())
+        self.assertNotIn("saved.tar", win.clipboard_text)
+        with patch.object(self.desktop.messagebox, "askyesno", return_value=False) as confirm:
+            win.correlate.invoke()
+        self.assertIn("deploy@fixture", confirm.call_args.args[1])
+        self.assertNotIn("saved.tar", win.clipboard_text)
+        with patch.object(self.desktop.messagebox, "askyesno", return_value=True):
+            win.correlate.invoke()
+        self.assertIn("Совпадения CVE между проектом и Docker", win.clipboard_text)
+        self.assertIn("сохранённом образе · saved.tar", win.clipboard_text)
+        self.assertIn("наблюдавшемся контейнере · Контейнер app", win.clipboard_text)
 
     def test_selecting_a_project_runs_prepared_osv_without_a_mode_change(self):
         from aidefender.tool_files import OSV_FILE, tools_dir

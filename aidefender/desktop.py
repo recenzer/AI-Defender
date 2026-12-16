@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Event, Thread
 from time import monotonic
 import tkinter as tk
@@ -17,7 +18,8 @@ from .desktop_display import configure_windows_dpi, scaled_pixels
 from .osv_scanner import prepared as osv_prepared
 from .guidance_ru import _LEVEL, _SERVER_ISSUES
 from .nuclei_report import read_report
-from .reports import ReportGroup, _report_site, _SECTIONS, _report, _report_server, _server_label, _show_path
+from .reports import (ReportGroup, _report_site, _SECTIONS, _report, _report_server, _server_label, _show_path,
+                      compare_cve_evidence)
 from .scan import scan_project
 from .scan_control import checkpoint, scan_cancellation, ScanCancelled
 from .scan_diff import comparison
@@ -44,7 +46,7 @@ _EXTENDED_HELP = (
     "В проекте Ruff проверит Python, Hadolint проверит Dockerfile.\n\n"
     "На сервере добавятся лимиты SSH, состояние контейнеров, журналы и память. "
     "Дополнительных запросов к сайту нет."
-    + (" Приложение предложит скачать анализаторы перед первым расширенным сканом."
+    + (" Приложение предложит скачать анализаторы и базы, которые понадобятся для выбранной проверки."
        if analyzer_setup.supported() else "")
 )
 _INTRO = {
@@ -187,6 +189,7 @@ class _Window:
         self.check_server_cve = osv_prepared()
         self.results = SimpleQueue()
         self.history = {}
+        self.cve_evidence = {}
         self.clipboard_text = ""
         self.last_folder = None
         self.project_baseline = None
@@ -223,6 +226,11 @@ class _Window:
         self.extra_option = ttk.Checkbutton(header, text="Расширенные проверки", style="Top.TCheckbutton",
                                             variable=self.extended, command=self._mode_changed)
         self.extra_option.grid(row=0, column=3, sticky="e")
+        self.refresh_databases = tk.BooleanVar(root)
+        self.refresh_option = ttk.Checkbutton(header, text="Обновить базы при следующей проверке",
+                                              style="Top.TCheckbutton", variable=self.refresh_databases)
+        self.refresh_option.grid(row=1, column=2, columnspan=3, sticky="e")
+        self.refresh_option.grid_remove()
         self.extra_tooltip = _Tooltip(self.extra_option, _EXTENDED_HELP)
         self.extra_option.bind("<F1>", lambda _: self.extra_tooltip.show())
         self.updater = UpdateManager(root, header, lambda: self.running)
@@ -251,6 +259,11 @@ class _Window:
         self.status.grid(row=0, column=0, sticky="ew")
         self.copy = ttk.Button(title_line, text="Скопировать отчёт", command=self.copy_report, state="disabled")
         self.copy.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.save = ttk.Button(title_line, text="Сохранить…", command=self.save_report, state="disabled")
+        self.save.grid(row=0, column=2, sticky="e", padx=(8, 0))
+        self.correlate = ttk.Button(title_line, text="Сверить CVE…", command=self.compare_reports)
+        self.correlate.grid(row=0, column=3, sticky="e", padx=(8, 0))
+        self.correlate.grid_remove()
         self.summary = ttk.Label(body, style="Subtle.TLabel", width=1)
         self.summary.grid(row=4, column=0, sticky="ew", pady=(2, 2))
         self.progress_row = ttk.Frame(body)
@@ -485,6 +498,10 @@ class _Window:
             self.extra_option.grid()
         else:
             self.extra_option.grid_remove()
+        if (self.current == "project" or self.include_remote.get()) and self.extended.get() and analyzer_setup.enabled():
+            self.refresh_option.grid()
+        else:
+            self.refresh_option.grid_remove()
         self._hide_tips()
         self._schedule_fit()
         if self.running:
@@ -610,7 +627,7 @@ class _Window:
 
     def _controls(self, busy):
         for control in (self.site_address, self.site_button, self.choose, self.again, self.remote_option, self.ssh_target,
-                        self.choose_key, self.extra_option, *self.options):
+                        self.choose_key, self.extra_option, self.refresh_option, *self.options):
             control.state(["disabled" if busy else "!disabled"])
         for name, form in self.pages.items():
             if name != self.current:
@@ -630,15 +647,13 @@ class _Window:
             return
         self.using_extra = self.extended.get()
         self._hide_tips()
-        install = prepare_tools and self.using_extra and analyzer_setup.should_offer() and messagebox.askyesno(
-            "Расширенные проверки",
-            "Скачать анализаторы и базы уязвимостей? Понадобится интернет и несколько гигабайт места. "
-            "Проверка начнётся после загрузки и будет выполняться офлайн для файлов проекта. "
-            "Если пропустить загрузку, приложение выполнит доступные проверки.",
-            parent=self.root, default=messagebox.YES,
-        )
+        prepare = prepare_tools and self.using_extra and analyzer_setup.enabled()
+        refresh = prepare and self.refresh_databases.get()
+        self.analyzer_notice = ""
+        if refresh:
+            self.refresh_databases.set(False)
         self.running = True
-        self.project_cancel = Event() if cancellable or install else None
+        self.project_cancel = Event() if cancellable or prepare else None
         self._controls(True)
         self.active_label = label
         self.partial = {}
@@ -647,37 +662,72 @@ class _Window:
             summary = f"Получено ответов 0 из {total}" if total else "Читаю доступные файлы…"
         self._display(label, title, summary, "", ready=False)
         self.progress_row.grid()
-        if cancellable or install:
+        if cancellable or prepare:
             self.cancel_scan.state(["!disabled"])
             self.cancel_scan.grid()
-        if total and not install:
+        if total and not prepare:
             self.progress.configure(mode="determinate", value=0, maximum=total)
         else:
             self.progress.configure(mode="indeterminate", value=0, maximum=100)
             self.progress.start(18)
-        if install:
+        if prepare:
             self.status.configure(text="Подготовка анализаторов…")
-            self.summary.configure(text="Подключаюсь к источникам анализаторов и баз…")
-            task = lambda: self._prepare_then_check(title, worker, target)
+            self.summary.configure(text="Определяю нужные инструменты и проверяю локальные базы…")
+            task = lambda: self._plan_analyzers(title, worker, target, refresh)
         else:
             task = lambda: worker(target)
         Thread(target=task, daemon=self.project_cancel is None).start()
         self.poll_timer = self.root.after(40, self.poll)
 
-    def _prepare_then_check(self, title, worker, target):
+    def _plan_analyzers(self, title, worker, target, refresh):
         try:
             with scan_cancellation(self.project_cancel):
-                analyzer_setup.install(lambda name: self.results.put(("prepare", name)))
+                selection = (analyzer_setup.server_selection() if isinstance(target, ServerTarget)
+                             else analyzer_setup.project_selection(target))
+                setup = analyzer_setup.plan(selection, refresh=refresh)
                 checkpoint()
         except ScanCancelled:
-            self.results.put(("done", ("Проверка отменена", "Загрузка остановлена. Можно повторить проверку.", "")))
+            self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
         except Exception:
-            self.results.put(("done", ("Проверка неполная", "Не удалось подготовить анализаторы",
-                                       "Проверь интернет и свободное место. Повтори проверку, чтобы скачать заново, "
-                                       "или пропусти загрузку для проверки доступными средствами.")))
+            self.results.put(("analyzer_plan", (title, worker, target, None)))
         else:
-            self.results.put(("prepared", title))
-            worker(target)
+            self.results.put(("analyzer_plan", (title, worker, target, setup)))
+
+    def _confirm_analyzers(self, setup):
+        items = [TOOL_NAMES.get(key, key) for key in setup.tools]
+        if setup.ecosystems:
+            items.append("базы OSV (" + ", ".join(setup.ecosystems) + ")")
+        if setup.trivy_database:
+            items.append("база образов Trivy")
+        message = "Скачать или восстановить компоненты для этой проверки?\n\n" + ", ".join(items) + "."
+        mib = 1024 ** 2
+        if setup.download_bytes:
+            message += f"\nЗагрузка программ ≈ {setup.download_bytes / mib:.0f} МиБ."
+        if setup.installed_bytes:
+            message += f" На диске после установки ≥ {setup.installed_bytes / mib:.0f} МиБ для программ."
+        if setup.ecosystems or setup.trivy_database:
+            message += "\nБазы загружаются отдельно. Размер зависит от версии базы."
+            if setup.database_bytes:
+                message += f" Предыдущие копии этих баз занимали {setup.database_bytes / mib:.0f} МиБ."
+        message += "\n\nМожно продолжить проверку с уже доступными средствами."
+        return messagebox.askyesno("Расширенные проверки", message, parent=self.root, default=messagebox.YES)
+
+    def _prepare_then_check(self, title, worker, target, setup):
+        try:
+            with scan_cancellation(self.project_cancel):
+                if setup is not None:
+                    analyzer_setup.install(setup, lambda name: self.results.put(("prepare", name)))
+                checkpoint()
+        except ScanCancelled:
+            self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+            return
+        except analyzer_setup.ToolError as error:
+            reason = error.args[0] if error.args else None
+            self.results.put(("analyzer_warning", reason))
+        except Exception:
+            self.results.put(("analyzer_warning", None))
+        self.results.put(("prepared", title))
+        worker(target)
 
     def scan(self, path: Path):
         last = 0.0
@@ -710,6 +760,7 @@ class _Window:
                 result = (*result[:2], (*delta, *result[2]))
             if not scan.incomplete:
                 self.project_baseline = key, scan
+            result = (*result, tuple(item for item in scan.findings if getattr(item, "evidence_locations", ())))
         except ScanCancelled:
             result = ("Проверка отменена", "Можно повторить проверку этой папки.", "")
         except Exception:
@@ -725,7 +776,11 @@ class _Window:
         try:
             if target.extended and osv_prepared():
                 target = replace(target, check_cve=True)
-            result = _report_server(check_server(target, progress=progress), target, fold_dependencies=True)
+            checks = check_server(target, progress=progress)
+            result = _report_server(checks, target, fold_dependencies=True)
+            evidence = tuple(item for item in checks.docker.findings if getattr(item, "evidence_locations", ())) \
+                if checks.docker is not None else ()
+            result = (*result, evidence)
         except Exception:
             result = ("Проверка неполная", "Не удалось получить результаты",
                       "Проверь выбранные параметры и доступность нужных инструментов. Повтори проверку.")
@@ -739,9 +794,27 @@ class _Window:
             except Empty:
                 self.poll_timer = self.root.after(50, self.poll)
                 return
+            if kind == "analyzer_plan":
+                title, worker, target, setup = data
+                if self.project_cancel.is_set():
+                    self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+                    continue
+                if setup is None:
+                    self.analyzer_notice = "Не удалось проверить локальные анализаторы перед сканированием."
+                consent = setup is not None and setup.actionable and self._confirm_analyzers(setup)
+                if self.project_cancel.is_set():
+                    self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+                    continue
+                Thread(target=self._prepare_then_check,
+                       args=(title, worker, target, setup if consent else None)).start()
+                continue
             if kind != "done" and self.project_cancel is not None and self.project_cancel.is_set():
                 continue
-            if kind == "prepare":
+            if kind == "analyzer_warning":
+                self.analyzer_notice = "Не удалось подготовить анализаторы. Проверка выполнена доступными средствами."
+                if data == "setup_rollback_failed":
+                    self.analyzer_notice += " Предыдущие файлы сохранены в папке .recovery-* рядом с каталогом анализаторов."
+            elif kind == "prepare":
                 self.summary.configure(text=f"Загружаю и проверяю {TOOL_NAMES.get(data, data)}…")
             elif kind == "prepared":
                 self.status.configure(text=data)
@@ -770,7 +843,13 @@ class _Window:
                 self.project_cancel = None
                 self.running = False
                 self._controls(False)
-                self.history[self.current] = self.active_label, *data
+                self.cve_evidence[self.current] = data[3] if len(data) > 3 else ()
+                if self.analyzer_notice:
+                    title, summary, details = data[:3]
+                    if isinstance(details, str):
+                        details = tuple(details.split("\n\n")) if details else ()
+                    data = title, summary, (self.analyzer_notice, *details)
+                self.history[self.current] = self.active_label, *data[:3]
                 self._display(*self.history[self.current])
                 return
 
@@ -796,12 +875,18 @@ class _Window:
             self.root.after_cancel(self.copy_timer)
             self.copy_timer = None
         self.copy.configure(text="Скопировать отчёт")
-        if ready:
-            self.copy.state(["!disabled"])
-            self.copy.grid()
+        for button in (self.copy, self.save):
+            if ready:
+                button.state(["!disabled"])
+                button.grid()
+            else:
+                button.state(["disabled"])
+                button.grid_remove()
+        if (ready and self.current == "site" and "project" in self.history
+                and self.cve_evidence.get("project") and self.cve_evidence.get("site")):
+            self.correlate.grid()
         else:
-            self.copy.state(["disabled"])
-            self.copy.grid_remove()
+            self.correlate.grid_remove()
         self.set_details(details)
 
     def set_details(self, details: str | tuple[str | ReportGroup, ...]):
@@ -809,7 +894,7 @@ class _Window:
         self.report.delete("1.0", "end")
         blocks = details.split("\n\n", _MAX_BLOCKS) if isinstance(details, str) else details
         if len(blocks) > _MAX_BLOCKS:
-            blocks = ["Показана часть отчёта. Нажми «Скопировать отчёт», чтобы получить весь текст.", *blocks[:_MAX_BLOCKS]]
+            blocks = ["Показана часть отчёта. Скопируй или сохрани полный отчёт.", *blocks[:_MAX_BLOCKS]]
         for number, block in enumerate(blocks):
             if number:
                 self.report.insert("end", "\n" if isinstance(block, ReportGroup) else "\n\n")
@@ -817,7 +902,7 @@ class _Window:
                 self._insert_group(block, number)
                 continue
             if block.count("\n") > 200:
-                block = "\n".join(block.split("\n", 200)[:200]) + "\nПолный список доступен в копии отчёта."
+                block = "\n".join(block.split("\n", 200)[:200]) + "\nПолный список доступен при копировании и сохранении."
             for index, line in enumerate(block.splitlines()):
                 if index:
                     self.report.insert("end", "\n")
@@ -856,7 +941,7 @@ class _Window:
                 else:
                     rows = list(group.rows[:200])
                     if len(group.rows) > len(rows):
-                        rows.append("Полный список доступен в копии отчёта.")
+                        rows.append("Полный список доступен при копировании и сохранении.")
                     point = self.report.index(f"{button} +1c")
                     self.report.insert(point, "\n" + "\n".join((group.label, *rows)), (tag,))
                     button.configure(text="▾ " + group.caption)
@@ -865,6 +950,54 @@ class _Window:
 
         button.configure(command=toggle)
         self.report.window_create("end", window=button, align="center")
+
+    def compare_reports(self):
+        if self.running or self.current != "site" or not {"project", "site"} <= self.history.keys():
+            return
+        project = self.cve_evidence.get("project")
+        docker = self.cve_evidence.get("site")
+        if not project or not docker:
+            return
+        project_label = self.history["project"][0]
+        server, title, summary, details = self.history["site"]
+        if not messagebox.askyesno(
+            "Сопоставление CVE",
+            f"Сопоставить результаты проекта и сервера, которые относятся к одной системе?\n\n"
+            f"Проект · {project_label}\nСервер · {server}",
+            parent=self.root, default=messagebox.NO,
+        ):
+            return
+        comparison = compare_cve_evidence(project, docker)
+        details = (details,) if isinstance(details, str) else details
+        scope = f"Источники сравнения\nПроект · {project_label}\nСервер · {server}"
+        self._display(server, title, summary, (scope, *comparison, *details))
+
+    def save_report(self):
+        if self.running or not self.clipboard_text:
+            return
+        report_text = self.clipboard_text
+        destination = filedialog.asksaveasfilename(
+            parent=self.root, title="Сохранить отчёт", initialfile="AI-Defender-report.txt",
+            defaultextension=".txt", filetypes=(("Текст UTF-8", "*.txt"),),
+        )
+        if not destination:
+            return
+        temporary = None
+        try:
+            path = Path(destination)
+            with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as report:
+                temporary = Path(report.name)
+                report.write(report_text)
+            temporary.replace(path)
+        except OSError:
+            messagebox.showerror("Не удалось сохранить отчёт", "Проверь доступ к папке и выбери файл снова.",
+                                 parent=self.root)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def copy_report(self):
         if self.running or not self.clipboard_text:
@@ -907,6 +1040,13 @@ def main() -> None:
 
     root = tk.Tk()
     window = _Window(root)
+    if frozen and sys.platform == "linux" and os.environ.get(updates._APPIMAGE_READY):
+        def report_ready(event):
+            if event.widget is root and root.winfo_viewable():
+                root.unbind("<Visibility>", notification)
+                updates.report_appimage_ready()
+
+        notification = root.bind("<Visibility>", report_ready, add="+")
     if frozen and len(args) == 4 and args[0] == "--update-complete":
         def cleanup():
             try:
@@ -917,8 +1057,8 @@ def main() -> None:
         Thread(target=cleanup).start()
         root.after_idle(window.updater.show_notes, __version__, args[3])
     else:
-        if args == ["--setup-cli"]:
-            root.after_idle(lambda: offer_unix_cli(root, force=True))
+        if args in (["--setup-cli"], ["--remove-cli-path"]):
+            root.after_idle(lambda: offer_unix_cli(root, force=True, remove=args[0] == "--remove-cli-path"))
         elif args:
             root.after_idle(window.start_input, Path(args[0]))
         elif sys.platform in {"linux", "darwin"}:
