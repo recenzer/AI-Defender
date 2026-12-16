@@ -158,6 +158,70 @@ class NativeDesktop(unittest.TestCase):
         self.assertIs(self.window.project_baseline, previous)
         self.assertFalse(self.window.cancel_scan.winfo_ismapped())
 
+    def test_late_project_cancel_discards_formatted_result_and_keeps_baseline(self):
+        win = self.window
+        previous = (None, Scan(scanned=1))
+        win.project_baseline = previous
+        rendering = threading.Event()
+        finish_rendering = threading.Event()
+        render_report = self.desktop._report
+
+        def report(*args, **kwargs):
+            rendering.set()
+            if not finish_rendering.wait(5):
+                raise TimeoutError("report render test did not resume")
+            return render_report(*args, **kwargs)
+
+        with TemporaryDirectory() as folder, \
+                patch.object(self.desktop, "scan_project", return_value=Scan(scanned=2)), \
+                patch.object(self.desktop, "_report", side_effect=report):
+            win.start(Path(folder))
+            try:
+                self.pump(rendering.is_set)
+                self.assertTrue(win.cancel_scan.winfo_ismapped())
+                win.cancel_scan.invoke()
+            finally:
+                finish_rendering.set()
+            self.finish()
+        self.assertEqual(win.status.cget("text"), "Проверка отменена")
+        self.assertIs(win.project_baseline, previous)
+        self.assertNotIn("Файлов прочитано 2", win.clipboard_text)
+
+    def test_cancel_during_analyzer_install_failure_does_not_start_server_check(self):
+        win = self.window
+        setup = self.desktop.analyzer_setup
+        installing = threading.Event()
+        fail_install = threading.Event()
+
+        def install(*_args):
+            installing.set()
+            if not fail_install.wait(5):
+                raise TimeoutError("analyzer install test did not resume")
+            raise OSError("fixture install failure")
+
+        win.tabs.select(win.site)
+        self.root.update()
+        win.remote_option.invoke()
+        win.ssh_value.set("deploy@fixture")
+        win.extended.set(True)
+        with (
+            patch.object(setup, "enabled", return_value=True),
+            patch.object(setup, "plan", return_value=setup.SetupPlan(("osv",), (), False, 0, 0, 0)),
+            patch.object(setup, "install", side_effect=install),
+            patch.object(self.desktop.messagebox, "askyesno", return_value=True),
+            patch.object(self.desktop, "check_server", return_value=ServerReport(None, Check(), Check())) as check,
+        ):
+            win.site_button.invoke()
+            try:
+                self.pump(installing.is_set)
+                self.assertTrue(win.cancel_scan.winfo_ismapped())
+                win.cancel_scan.invoke()
+            finally:
+                fail_install.set()
+            self.finish()
+        check.assert_not_called()
+        self.assertEqual(win.status.cget("text"), "Проверка отменена")
+
     def test_update_button_is_only_visible_with_a_new_release(self):
         manager = self.window.updater
         self.assertFalse(manager.button.winfo_ismapped())
@@ -590,6 +654,27 @@ class NativeDesktop(unittest.TestCase):
         self.assertIn("Совпадения CVE между проектом и Docker", win.clipboard_text)
         self.assertIn("сохранённом образе · saved.tar", win.clipboard_text)
         self.assertIn("наблюдавшемся контейнере · Контейнер app", win.clipboard_text)
+        confirmed_report = win.clipboard_text
+        win.tabs.select(win.project)
+        self.root.update()
+        win.tabs.select(win.site)
+        self.root.update()
+        self.assertEqual(win.clipboard_text, confirmed_report)
+        with TemporaryDirectory() as folder:
+            output = Path(folder, "report.txt")
+            with patch.object(self.desktop.filedialog, "asksaveasfilename", return_value=str(output)):
+                win.save.invoke()
+            self.assertEqual(output.read_text(encoding="utf-8"), confirmed_report)
+            win.tabs.select(win.project)
+            self.root.update()
+            with patch.object(self.desktop, "scan_project", return_value=Scan(scanned=1)):
+                win.start(Path(folder))
+                self.finish()
+        win.tabs.select(win.site)
+        self.root.update()
+        self.assertNotIn("saved.tar", win.clipboard_text)
+        self.assertIn("Контейнер app", win.clipboard_text)
+        self.assertFalse(win.correlate.winfo_ismapped())
 
     def test_selecting_a_project_runs_prepared_osv_without_a_mode_change(self):
         from aidefender.tool_files import OSV_FILE, tools_dir
