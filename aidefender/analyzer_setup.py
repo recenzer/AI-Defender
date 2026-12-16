@@ -253,8 +253,28 @@ def _setup_lock(target):
         yield
 
 
+def _publication_component(target, relative):
+    for parent in reversed(relative.parents):
+        if not parent.parts:
+            continue
+        try:
+            info = (target / parent).lstat()
+        except FileNotFoundError:
+            break
+        if is_link(info):
+            raise ToolError("untrusted")
+        if stat.S_ISREG(info.st_mode):
+            # Replace a damaged managed directory with its complete staged subtree.
+            return parent
+        if not stat.S_ISDIR(info.st_mode):
+            raise ToolError("untrusted")
+    return relative
+
+
 def _publish(source, target, components):
     # Downloads and validation finish before changing any installed component.
+    _safe_parents(target)
+    components = tuple(dict.fromkeys(_publication_component(target, relative) for relative in components))
     for relative in components:
         _safe_parents((target / relative).parent)
     # A failed rollback must survive automatic cleanup of the download staging area.

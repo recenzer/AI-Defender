@@ -6,9 +6,10 @@ import json
 from pathlib import Path
 import re
 import stat
+from struct import Struct
 from tempfile import TemporaryDirectory
 
-from .fileio import is_link, read_regular
+from .fileio import is_link, open_regular, read_regular
 from .image_archive import IMAGE_LIMIT, is_image_archive, stage_archive
 from .model import DependencyFinding, SEVERITY
 from .secrets import redact_credentials
@@ -29,6 +30,50 @@ _ECOSYSTEMS = {"npm": "npm", "node-pkg": "npm", "yarn": "npm", "pnpm": "npm",
                "jar": "Maven", "pom": "Maven"}
 _JAVA_ARCHIVES = ("jar", "war", "ear", "par", "sar")
 
+_BOLT_PAGE = Struct("<QHHI")
+_BOLT_META = Struct("<IIII6Q")
+_BOLT_MAGIC = 0xED0CDAED
+_BOLT_META_FLAG = 0x04
+_BOLT_PAGE_SIZES = tuple(1 << bits for bits in range(10, 17))
+_MAX_DATABASE_BYTES = 8 * 1024**3
+
+
+def _bolt_metadata(stream, offset):
+    stream.seek(offset)
+    header = stream.read(_BOLT_PAGE.size + _BOLT_META.size)
+    if len(header) != _BOLT_PAGE.size + _BOLT_META.size:
+        return None
+    page, flag, _, _ = _BOLT_PAGE.unpack_from(header)
+    meta = header[_BOLT_PAGE.size:]
+    magic, version, page_size, _, root, _, _, page_count, tx, checksum = _BOLT_META.unpack(meta)
+    if (magic != _BOLT_MAGIC or version != 2 or page_size not in _BOLT_PAGE_SIZES
+            or flag != _BOLT_META_FLAG or page not in (0, 1) or page * page_size != offset or tx % 2 != page):
+        return None
+    # bbolt protects each metadata page with FNV-1a. Its transaction ID selects the newest valid page.
+    digest = 0xCBF29CE484222325
+    for byte in meta[:-8]:
+        digest = ((digest ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    if checksum == digest:
+        return tx, page_size, root, page_count
+    return None
+
+
+def _check_database_header(database, info):
+    with open_regular(database, _MAX_DATABASE_BYTES, info) as (stream, opened):
+        primary = _bolt_metadata(stream, 0)
+        if primary is not None:
+            secondary = _bolt_metadata(stream, primary[1])
+            candidates = (entry for entry in (primary, secondary) if entry is not None)
+        else:
+            candidates = (entry for size in _BOLT_PAGE_SIZES
+                          if (entry := _bolt_metadata(stream, size)) is not None)
+        latest = max(candidates, default=None)
+        if latest is None:
+            raise ValueError("invalid Trivy database header")
+        _, page_size, root, page_count = latest
+        if not (page_count >= 4 and 2 <= root < page_count and page_count * page_size <= opened.st_size):
+            raise ValueError("truncated Trivy database")
+
 
 def database_date(cache):
     database = cache / "db" / "trivy.db"
@@ -38,8 +83,9 @@ def database_date(cache):
         if any(is_link(parent.lstat()) for parent in database.parents):
             raise ValueError
         info = database.lstat()
-        if is_link(info) or not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 8 * 1024**3:
+        if is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_DATABASE_BYTES:
             raise ValueError
+        _check_database_header(database, info)
         meta = json.loads(read_regular(database.with_name("metadata.json"), 8192))
         if meta["Version"] != 2:
             raise ValueError

@@ -26,6 +26,8 @@ class CliPathTests(unittest.TestCase):
 
     def test_windows_uninstall_removes_only_an_owned_entry(self):
         target = r"C:\Users\Example\Apps\AI-Defender"
+        relocated = r"C:\Apps\AI-Defender"
+        trailing = r"C:\New"
         original = r"%USERPROFILE%\bin"
         user_environment = {"Path": (original, 2)}
         installation = {}
@@ -48,13 +50,22 @@ class CliPathTests(unittest.TestCase):
         user32 = SimpleNamespace(SendMessageTimeoutW=lambda *args: None)
         with patch.dict(sys.modules, {"winreg": registry}), \
                 patch("ctypes.windll", SimpleNamespace(user32=user32), create=True):
+            cli_path.configure_windows_cli_path(target, refresh=True)
+            self.assertEqual(user_environment["Path"], (original, 2))
+            self.assertEqual(installation, {})
             cli_path.configure_windows_cli_path(target, remove=False)
             cli_path.configure_windows_cli_path(target, remove=False)
             self.assertEqual(user_environment["Path"], (f"{original};{target}", 2))
             self.assertEqual(installation["CLIPath"], (target, 1))
-            user_environment["Path"] = (f"{original};{target};C:\\New", 2)
+            user_environment["Path"] = (f"{original};{target};{trailing}", 2)
+            cli_path.configure_windows_cli_path(relocated, refresh=True)
+            self.assertEqual(user_environment["Path"], (f"{original};{relocated};{trailing}", 2))
+            self.assertEqual(installation["CLIPath"], (relocated, 1))
             cli_path.configure_windows_cli_path(target, remove=True)
-            self.assertEqual(user_environment["Path"], (f"{original};C:\\New", 2))
+            self.assertEqual(user_environment["Path"], (f"{original};{relocated};{trailing}", 2))
+            self.assertEqual(installation["CLIPath"], (relocated, 1))
+            cli_path.configure_windows_cli_path(relocated.lower(), remove=True)
+            self.assertEqual(user_environment["Path"], (f"{original};{trailing}", 2))
             self.assertEqual(installation, {})
             user_environment["Path"] = (f"{original};{target}", 2)
             cli_path.configure_windows_cli_path(target, remove=False)
@@ -72,22 +83,47 @@ class CliPathTests(unittest.TestCase):
             original = b"# existing config without trailing newline"
             profile.write_bytes(original)
             env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
-            with patch.dict(os.environ, env, clear=True):
+            inherited = dict(env, PATH=f"{home}/.local/bin:{env['PATH']}")
+            with patch.dict(os.environ, inherited, clear=True):
                 cli_path.install_unix_cli(executable, home, "bash")
                 cli_path.install_unix_cli(executable, home, "bash")
             self.assertTrue(profile.read_bytes().startswith(original))
             self.assertEqual(profile.read_bytes().count(b"# AI-Defender CLI"), 1)
             self.assertEqual((home / ".bashrc").read_bytes().count(b"# AI-Defender CLI"), 1)
             result = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-c", '. "$HOME/.bash_profile"; aidefender-cli "a b"'],
+                ["bash", "--noprofile", "--norc", "-c", '. "$HOME/.bashrc"; aidefender-cli "a b"'],
                 env=env, capture_output=True, text=True, check=True,
             )
             self.assertEqual(result.stdout.splitlines(), ["--cli", "a b"])
-            cli_path.remove_unix_cli(home, "bash")
-            cli_path.remove_unix_cli(home, "bash")
+            cli_path.remove_unix_cli(home)
+            cli_path.remove_unix_cli(home)
             self.assertEqual(profile.read_bytes(), original)
             self.assertEqual((home / ".bashrc").read_bytes(), b"")
             self.assertFalse((home / ".local/bin/aidefender-cli").exists())
+
+    def test_remove_restores_old_and_custom_profiles_after_shell_changes(self):
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            original = b"# User configuration\n"
+            legacy = home / ".bashrc"
+            legacy.write_bytes(original + cli_path._shell_block(cli_path._POSIX_PATH))
+            custom = home / "custom-zsh"
+            custom.mkdir()
+            zshrc = custom / ".zshrc"
+            zshrc.write_bytes(original)
+            other_setting = b"export USER_SETTING=preserve\n"
+            env = {"PATH": "/usr/bin:/bin"}
+            with patch.dict(os.environ, dict(env, ZDOTDIR=str(custom)), clear=True):
+                cli_path.install_unix_cli(home / "test-app", home, "zsh")
+            with zshrc.open("ab") as stream:
+                stream.write(other_setting)
+            with patch.dict(os.environ, env, clear=True):
+                cli_path.install_unix_cli(home / "test-app", home, "fish")
+                cli_path.remove_unix_cli(home)
+            self.assertFalse((home / ".local/bin/aidefender-cli").exists())
+            self.assertEqual(legacy.read_bytes(), original)
+            self.assertEqual(zshrc.read_bytes(), original + other_setting)
+            self.assertEqual((home / ".config/fish/conf.d/ai-defender.fish").read_bytes(), b"")
 
     def test_existing_unmanaged_launcher_is_preserved(self):
         with TemporaryDirectory() as temp:

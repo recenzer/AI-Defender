@@ -16,13 +16,13 @@ from aidefender import __version__, updates
 from aidefender.cli_path import install_unix_cli, remove_unix_cli
 
 
-BASELINE = "1.1.2"
-# Published asset digests from GitHub Release v1.1.2.
+BASELINE = "1.2.0"
+# Published asset digests from GitHub Release v1.2.0.
 BASELINE_DIGESTS = {
-    "linux-x86_64.AppImage": "9afd4dc937653d48d0a9fde179a6287ea5bc19a6d7a669431c1827a4b9358946",
-    "macos-arm64.dmg": "b301cc78ec353bfe3a5ff982cea51a8e7421076d818ca0693ec6d521a8f8dec0",
-    "macos-x86_64.dmg": "144044434f300411aad99ba0ab5b9227737b9020080ba1842b8df146ab25e851",
-    "windows-x64-Setup.exe": "8c1d293fe2298d609fe72107e1eae2364229068e718d9edffa7401a407825dc5",
+    "linux-x86_64.AppImage": "7516bee046ac4a820446e610e1341df8a5a2600bd245408c2ba538e9a97efdd9",
+    "macos-arm64.dmg": "30fa279b0fca5612ca19a19951719bdd60719ad4fec0a47b54b95a4b93f6c38b",
+    "macos-x86_64.dmg": "9dc986976c7fb767d83ca4a47d5241a086ca20cf3e641aaed62e22b31ce3e666",
+    "windows-x64-Setup.exe": "216ee0b007cb922ae121f5da7890df00a87d81232f5e285bac22e445c03d7a5f",
 }
 
 
@@ -73,7 +73,7 @@ def unix_cli(executable, scratch, env, shell):
         yield cli_version
     finally:
         with patch.dict(os.environ, shell_env, clear=True):
-            remove_unix_cli(home, shell)
+            remove_unix_cli(home)
         assert profile.read_bytes() == original
         assert not (home / ".local/bin/aidefender-cli").exists()
 

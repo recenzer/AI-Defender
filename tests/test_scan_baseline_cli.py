@@ -105,6 +105,27 @@ class BaselineScanCliTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in report["findings"]], [changed])
         self.assertFalse(report["incomplete"])
 
+    def test_changed_files_counts_a_checked_build_output(self):
+        with TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            project = work / "project"
+            (project / "dist").mkdir(parents=True)
+            (project / "main.py").write_text("answer = 42\n", encoding="utf-8")
+            (project / "dist" / "release.txt").write_text("Generated text\n", encoding="utf-8")
+            manifest = work / "paths"
+            for path, code, uninspected in (("dist/release.txt", 0, 0), ("dist/broken.tar", 2, 1)):
+                with self.subTest(path=path):
+                    if code == 2:
+                        (project / path).write_bytes(b"not an archive")
+                    manifest.write_bytes(path.encode("utf-8") + b"\0")
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        status = main(["scan", str(project), "--strict", "--changed-files", str(manifest),
+                                       "--format", "json"])
+                    report = json.loads(output.getvalue())
+                    self.assertEqual(status, code)
+                    self.assertEqual(report["scope"]["uninspected_paths"], uninspected)
+
     def test_strict_changed_files_reports_an_uninspected_binary(self):
         with TemporaryDirectory() as temporary:
             work = Path(temporary)

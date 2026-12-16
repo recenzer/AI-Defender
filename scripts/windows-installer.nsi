@@ -63,6 +63,14 @@ Section "$(AppComponent)"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender" "NoRepair" 1
+  ReadRegStr $0 HKCU "Software\recenzer\AI-Defender" "CLIPath"
+  ${If} $0 != ""
+    nsExec::Exec '"$INSTDIR\aidefender-cli.exe" --refresh-cli-path'
+    Pop $0
+    ${If} $0 != "0"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(PathFailed)" /SD IDOK
+    ${EndIf}
+  ${EndIf}
 SectionEnd
 
 Section /o "$(PathComponent)"
@@ -78,9 +86,13 @@ Section "Uninstall"
     nsExec::Exec '"$INSTDIR\aidefender-cli.exe" --remove-cli-path'
     Pop $0
   ${EndIf}
-  Delete "$SMPROGRAMS\AI-Defender.lnk"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender"
-  DeleteRegKey HKCU "Software\recenzer\AI-Defender"
+  ReadRegStr $0 HKCU "Software\recenzer\AI-Defender" "InstallDir"
+  ${If} $0 == $INSTDIR
+    Delete "$SMPROGRAMS\AI-Defender.lnk"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AI-Defender"
+    DeleteRegValue HKCU "Software\recenzer\AI-Defender" "InstallDir"
+    DeleteRegKey /ifempty HKCU "Software\recenzer\AI-Defender"
+  ${EndIf}
   Delete "$INSTDIR\AI-Defender.exe"
   Delete "$INSTDIR\aidefender-cli.exe"
   Delete "$INSTDIR\START-HERE.txt"

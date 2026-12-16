@@ -64,6 +64,7 @@ def windows(installer, scratch, env, baseline):
             return ""
 
     install = scratch / "Installed AI-Defender"
+    relocated = scratch / "Moved AI-Defender"
     original_path = current_path()
     cli = install / "aidefender-cli.exe"
     sentinel = install / "tools" / "user-data"
@@ -111,11 +112,30 @@ def windows(installer, scratch, env, baseline):
                 if app.poll() is None:
                     app.terminate()
                     app.wait(timeout=10)
+
+        # A silent install leaves the optional first-time PATH checkbox unchecked.
+        nsis(installer, "/D", relocated, scratch, env)
+        entries = current_path().split(";")
+        assert str(install) not in entries and entries.count(str(relocated)) == 1
+        # Model a fresh terminal using the current registry PATH. Ignore transient
+        # entries inherited from the CI parent and Windows path aliases.
+        system = Path(env["SYSTEMROOT"]) / "System32"
+        terminal = dict(env, PATH=os.pathsep.join((str(system), os.path.expandvars(current_path()))))
+        resolved = command(system / "where.exe", "aidefender-cli.exe",
+                           cwd=scratch, env=terminal).splitlines()
+        assert Path(resolved[0]).samefile(relocated / "aidefender-cli.exe"), resolved
+        assert command(system / "cmd.exe", "/D", "/C", "aidefender-cli", "--version",
+                       cwd=scratch, env=terminal) == __version__
+        nsis(install / "Uninstall.exe", "_?", install, scratch, env)
+        assert current_path().split(";").count(str(relocated)) == 1
+        assert (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/AI-Defender.lnk").is_file()
     finally:
-        uninstaller = install / "Uninstall.exe"
-        if uninstaller.is_file():
-            nsis(uninstaller, "_?", install, scratch, env)
+        for directory in (relocated, install):
+            uninstaller = directory / "Uninstall.exe"
+            if uninstaller.is_file():
+                nsis(uninstaller, "_?", directory, scratch, env)
     assert not (install / "AI-Defender.exe").exists() and sentinel.is_file()
+    assert not (relocated / "AI-Defender.exe").exists()
     assert current_path() == original_path
 
 

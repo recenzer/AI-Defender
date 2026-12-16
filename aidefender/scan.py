@@ -60,7 +60,7 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
         raise ValueError("scan root must be a local directory, not a link")
     root = root.resolve()
     result = Scan()
-    deployment = DeploymentAudit()
+    deployment = DeploymentAudit(remaining_paths)
     routes = ProjectRoutes()
     direct_build = skip_generated and root.name.casefold() in BUILD_FOLDERS
     batch = None
@@ -167,8 +167,6 @@ def scan_project(root: Path, *, skip_generated: bool = True, osv: bool = False,
                         images.add(path, relative, info) if local_analyzers else is_image_archive(path, info)
                     )
                     deployment.archive(path, relative, info, image=image)
-                    if remaining_paths is not None:
-                        remaining_paths.discard(relative)
                     result.scanned += 1
                     if progress is not None:
                         progress(result.scanned, len(result.findings))

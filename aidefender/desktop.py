@@ -66,6 +66,7 @@ _SURFACE = "#FFFFFF"
 _FONT = ("Segoe UI", 10)
 _BOLD = ("Segoe UI", 10, "bold")
 _MAX_BLOCKS = 180
+_CANCELLED = ("Проверка отменена", "Можно повторить проверку.", "")
 
 
 def _styles(root):
@@ -190,6 +191,7 @@ class _Window:
         self.results = SimpleQueue()
         self.history = {}
         self.cve_evidence = {}
+        self.cve_comparison = ()
         self.clipboard_text = ""
         self.last_folder = None
         self.project_baseline = None
@@ -322,6 +324,7 @@ class _Window:
     def _site_edited(self, *_):
         if not self.running and self.current == "site":
             self.history.pop("site", None)
+            self.cve_comparison = ()
             self._display("", *_INTRO["site"], ready=False)
             self._settings_changed()
 
@@ -369,6 +372,7 @@ class _Window:
         if self.running:
             return
         self.history.pop("project", None)
+        self.cve_comparison = ()
         if self.include_remote.get():
             self.history.pop("site", None)
         self._change_page()
@@ -507,7 +511,7 @@ class _Window:
         if self.running:
             return
         if self.current in self.history:
-            self._display(*self.history[self.current])
+            self._display_history()
         else:
             self._display("", *_INTRO[self.current], ready=False)
         (self.site_address if self.current == "site" else self.choose).focus_set()
@@ -650,6 +654,7 @@ class _Window:
         prepare = prepare_tools and self.using_extra and analyzer_setup.enabled()
         refresh = prepare and self.refresh_databases.get()
         self.analyzer_notice = ""
+        self.cve_comparison = ()
         if refresh:
             self.refresh_databases.set(False)
         self.running = True
@@ -687,7 +692,7 @@ class _Window:
                 setup = analyzer_setup.plan(selection, refresh=refresh)
                 checkpoint()
         except ScanCancelled:
-            self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+            self.results.put(("done", _CANCELLED))
         except Exception:
             self.results.put(("analyzer_plan", (title, worker, target, None)))
         else:
@@ -719,15 +724,14 @@ class _Window:
                     analyzer_setup.install(setup, lambda name: self.results.put(("prepare", name)))
                 checkpoint()
         except ScanCancelled:
-            self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+            self.results.put(("done", _CANCELLED))
             return
         except analyzer_setup.ToolError as error:
             reason = error.args[0] if error.args else None
             self.results.put(("analyzer_warning", reason))
         except Exception:
             self.results.put(("analyzer_warning", None))
-        self.results.put(("prepared", title))
-        worker(target)
+        self.results.put(("prepared", (title, worker, target)))
 
     def scan(self, path: Path):
         last = 0.0
@@ -758,11 +762,11 @@ class _Window:
             if previous is not None and previous[0] == key:
                 delta = comparison(previous[1], scan)
                 result = (*result[:2], (*delta, *result[2]))
-            if not scan.incomplete:
-                self.project_baseline = key, scan
-            result = (*result, tuple(item for item in scan.findings if getattr(item, "evidence_locations", ())))
+            evidence = tuple(item for item in scan.findings if getattr(item, "evidence_locations", ()))
+            baseline = None if scan.incomplete else (key, scan)
+            result = (*result, evidence, baseline)
         except ScanCancelled:
-            result = ("Проверка отменена", "Можно повторить проверку этой папки.", "")
+            result = _CANCELLED
         except Exception:
             # Do not echo paths, credentials or tracebacks from untrusted inputs.
             result = ("Проверка неполная", "Не удалось проверить папку",
@@ -797,19 +801,22 @@ class _Window:
             if kind == "analyzer_plan":
                 title, worker, target, setup = data
                 if self.project_cancel.is_set():
-                    self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+                    self.results.put(("done", _CANCELLED))
                     continue
                 if setup is None:
                     self.analyzer_notice = "Не удалось проверить локальные анализаторы перед сканированием."
                 consent = setup is not None and setup.actionable and self._confirm_analyzers(setup)
                 if self.project_cancel.is_set():
-                    self.results.put(("done", ("Проверка отменена", "Можно повторить проверку.", "")))
+                    self.results.put(("done", _CANCELLED))
                     continue
                 Thread(target=self._prepare_then_check,
                        args=(title, worker, target, setup if consent else None)).start()
                 continue
-            if kind != "done" and self.project_cancel is not None and self.project_cancel.is_set():
-                continue
+            cancelled = self.project_cancel is not None and self.project_cancel.is_set()
+            if cancelled:
+                if kind not in {"done", "prepared"}:
+                    continue
+                kind, data = "done", _CANCELLED
             if kind == "analyzer_warning":
                 self.analyzer_notice = "Не удалось подготовить анализаторы. Проверка выполнена доступными средствами."
                 if data == "setup_rollback_failed":
@@ -817,7 +824,8 @@ class _Window:
             elif kind == "prepare":
                 self.summary.configure(text=f"Загружаю и проверяю {TOOL_NAMES.get(data, data)}…")
             elif kind == "prepared":
-                self.status.configure(text=data)
+                title, worker, target = data
+                self.status.configure(text=title)
                 if self.total:
                     self.progress.stop()
                     self.progress.configure(mode="determinate", value=0, maximum=self.total)
@@ -825,6 +833,7 @@ class _Window:
                     self.summary.configure(text=f"Получено ответов 0 из {self.total}")
                 else:
                     self.summary.configure(text="Читаю доступные файлы…")
+                Thread(target=worker, args=(target,)).start()
             elif kind == "files":
                 self.summary.configure(text=f"Прочитано файлов {data[0]}   ·   Замечаний {data[1]}")
             elif kind == "tool":
@@ -844,14 +853,23 @@ class _Window:
                 self.running = False
                 self._controls(False)
                 self.cve_evidence[self.current] = data[3] if len(data) > 3 else ()
-                if self.analyzer_notice:
+                if len(data) > 4 and data[4] is not None:
+                    self.project_baseline = data[4]
+                if self.analyzer_notice and data != _CANCELLED:
                     title, summary, details = data[:3]
                     if isinstance(details, str):
                         details = tuple(details.split("\n\n")) if details else ()
                     data = title, summary, (self.analyzer_notice, *details)
                 self.history[self.current] = self.active_label, *data[:3]
-                self._display(*self.history[self.current])
+                self._display_history()
                 return
+
+    def _display_history(self):
+        label, title, summary, details = self.history[self.current]
+        if self.current == "site" and self.cve_comparison:
+            details = (details,) if isinstance(details, str) else details
+            details = (*self.cve_comparison, *details)
+        self._display(label, title, summary, details)
 
     def _display(self, label, title, summary, details, *, ready=True):
         self.full_label = label
@@ -959,7 +977,7 @@ class _Window:
         if not project or not docker:
             return
         project_label = self.history["project"][0]
-        server, title, summary, details = self.history["site"]
+        server = self.history["site"][0]
         if not messagebox.askyesno(
             "Сопоставление CVE",
             f"Сопоставить результаты проекта и сервера, которые относятся к одной системе?\n\n"
@@ -967,10 +985,9 @@ class _Window:
             parent=self.root, default=messagebox.NO,
         ):
             return
-        comparison = compare_cve_evidence(project, docker)
-        details = (details,) if isinstance(details, str) else details
         scope = f"Источники сравнения\nПроект · {project_label}\nСервер · {server}"
-        self._display(server, title, summary, (scope, *comparison, *details))
+        self.cve_comparison = (scope, *compare_cve_evidence(project, docker))
+        self._display_history()
 
     def save_report(self):
         if self.running or not self.clipboard_text:

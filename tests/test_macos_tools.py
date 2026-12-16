@@ -1,14 +1,17 @@
 from dataclasses import replace
+from datetime import datetime, timezone
 from errno import EACCES, EIO
 from hashlib import sha256
+import json
 from pathlib import Path
+from struct import pack
 from tempfile import TemporaryDirectory
 import os
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from aidefender import analyzer_setup, tool_files
+from aidefender import analyzer_setup, image_audit, tool_files
 from aidefender.analyzer_assets import analyzer_path, assets_for
 from aidefender.macos_tools import ASSETS, MAC_NAMES
 from scripts.prepare_macos_tools import prepare
@@ -192,6 +195,82 @@ class MacToolsTests(unittest.TestCase):
                 self.assertEqual(old.read_bytes(), b"keep")
                 self.assertFalse(list(target.parent.glob(".download-*")))
                 self.assertFalse(list(target.parent.glob(".recovery-*")))
+
+    def test_repair_replaces_regular_file_blocking_the_managed_osv_directory(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "managed-tools"
+            target.mkdir()
+            blocker = target / "osv"
+            blocker.write_bytes(b"damaged managed file")
+            external = root / "external"
+            external.mkdir()
+            outside = external / "all.zip"
+            outside.write_bytes(b"external database")
+            setup = analyzer_setup.SetupPlan(("osv",), (), False, 0, 0, 0)
+
+            def prepare(system, _keys, output, *, progress):
+                binary = analyzer_path(output, "osv", system)
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"prepared analyzer")
+
+            rename = Path.rename
+
+            def unavailable_stage(source, dest):
+                if dest == blocker and source.parent.name == "tools":
+                    raise OSError(EIO, "simulated publish failure")
+                return rename(source, dest)
+
+            with (
+                patch.object(analyzer_setup, "managed_tools_dir", return_value=target),
+                patch.object(analyzer_setup, "current_assets", return_value=assets_for("win32", "AMD64")),
+                patch.object(analyzer_setup, "prepare_tools", side_effect=prepare),
+                patch.dict(os.environ, {"AIDEFENDER_OSV_CACHE": str(external)}),
+            ):
+                with patch.object(Path, "rename", new=unavailable_stage):
+                    with self.assertRaises(OSError):
+                        analyzer_setup.install(setup, lambda _: None)
+                self.assertEqual(blocker.read_bytes(), b"damaged managed file")
+                analyzer_setup.install(setup, lambda _: None)
+                binary = analyzer_path(target, "osv", analyzer_setup.sys.platform)
+                self.assertEqual(binary.read_bytes(), b"prepared analyzer")
+                self.assertEqual(outside.read_bytes(), b"external database")
+
+    def test_trivy_plan_repairs_truncated_database_even_with_fresh_metadata(self):
+        page_size = 4096
+
+        def page(number):
+            meta = pack("<IIII5Q", 0xED0CDAED, 2, page_size, 0, 3, 0, 2, 4, number)
+            digest = 0xCBF29CE484222325
+            for value in meta:
+                digest = ((digest ^ value) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+            return (pack("<QHHI", number, 4, 0, 0) + meta + pack("<Q", digest)).ljust(page_size, b"\0")
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            binary = analyzer_path(root, "trivy", analyzer_setup.sys.platform)
+            cache = binary.parent / "cache" / "db"
+            cache.mkdir(parents=True)
+            now = datetime.now(timezone.utc)
+            (cache / "metadata.json").write_text(json.dumps({"Version": 2, "UpdatedAt": now.isoformat()}),
+                                                  encoding="utf-8")
+            database = cache / "trivy.db"
+            with (
+                patch.object(analyzer_setup, "current_assets", return_value=assets_for("win32", "AMD64")),
+                patch.object(analyzer_setup, "platform_tool"),
+                patch.object(analyzer_setup, "verified_tool", return_value=binary),
+                patch.object(image_audit, "analyzer_roots", return_value=(root,)),
+            ):
+                selection = analyzer_setup.Selection(("trivy",))
+                database.write_bytes(page(0) + page(1) + b"\0" * (2 * page_size))
+                self.assertFalse(analyzer_setup.plan(selection).actionable)
+                # bbolt recovers using its second metadata page when the first is unreadable.
+                database.write_bytes(b"\0" * page_size + page(1) + b"\0" * (2 * page_size))
+                self.assertFalse(analyzer_setup.plan(selection).actionable)
+                database.write_bytes(page(0) + page(1))
+                repair = analyzer_setup.plan(selection)
+                self.assertTrue(repair.trivy_database)
+                self.assertFalse(repair.tools)
 
     def test_publish_keeps_recovery_files_when_rollback_is_denied(self):
         for rollback_denied in (False, True):

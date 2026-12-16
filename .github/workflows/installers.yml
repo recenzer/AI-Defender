@@ -52,7 +52,7 @@ jobs:
           $baseline = python -B scripts/verify_installer_update.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($baseline) {
-            gh release download v1.1.2 --repo recenzer/AI-Defender --pattern $baseline --dir $env:RUNNER_TEMP
+            gh release download v1.2.0 --repo recenzer/AI-Defender --pattern $baseline --dir $env:RUNNER_TEMP
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $baselineArgs = @('--baseline', (Join-Path $env:RUNNER_TEMP $baseline))
           }
@@ -103,7 +103,7 @@ jobs:
           baseline_args=()
           baseline="$(python -B scripts/verify_installer_update.py)"
           if [[ -n "$baseline" ]]; then
-            gh release download v1.1.2 --repo recenzer/AI-Defender --pattern "$baseline" --dir "$RUNNER_TEMP"
+            gh release download v1.2.0 --repo recenzer/AI-Defender --pattern "$baseline" --dir "$RUNNER_TEMP"
             baseline_args=(--baseline "$RUNNER_TEMP/$baseline")
           fi
           python -B scripts/build.py --installer --output "$RUNNER_TEMP/ad-macos"
@@ -196,7 +196,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ad-baseline"
           baseline="$(python3 -B scripts/verify_installer_update.py)"
           if [[ -n "$baseline" ]]; then
-            gh release download v1.1.2 --repo recenzer/AI-Defender \
+            gh release download v1.2.0 --repo recenzer/AI-Defender \
               --pattern "$baseline" --dir "$RUNNER_TEMP/ad-baseline"
           fi
           docker run --rm -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/appimage:/release:ro" -w /source \
