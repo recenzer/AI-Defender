@@ -11,6 +11,8 @@ from .framework_source import (
     check_flask_assignment, check_framework_call, django_framework_findings, flask_boolean_override,
 )
 from .model import Finding
+from .html_review import scan_html
+from .web_config import django_web_findings
 from .route_review import express_route_review, python_route_review
 from .python_sql import scan_sql_scope, sql_constructor
 
@@ -386,6 +388,7 @@ def _django_settings(path: str, tree: ast.Module) -> list[Finding]:
     findings = [Finding(rule, severity, path, settings[name].lineno, message, remediation)
                 for name, unsafe, rule, severity, message, remediation in checks if unsafe]
     findings.extend(django_framework_findings(path, settings))
+    findings.extend(django_web_findings(path, settings))
     return findings
 
 
@@ -969,6 +972,8 @@ def scan_source(path: str, text: str, *, report_gaps: bool = False, project_rout
     """Return high-signal findings without embedding source contents in the report."""
     source_path = PurePosixPath(path.replace("\\", "/"))
     suffix = source_path.suffix.lower()
+    if suffix in {".htm", ".html"}:
+        return scan_html(path, text, report_gaps)
     if suffix in {".py", ".pyw"}:
         try:
             tree = ast.parse(text, filename=path)

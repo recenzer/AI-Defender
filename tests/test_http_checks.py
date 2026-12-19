@@ -101,10 +101,11 @@ class HTTPChecks(unittest.TestCase):
         self.assertEqual([(item.rule, item.line) for item in findings], [
             ("HTTP-SESSION-SECURE-MISSING", 2), ("HTTP-SESSION-HTTPONLY-MISSING", 2),
             ("HTTP-SESSION-SAMESITE-OMISSION", 2), ("HTTP-SESSION-CACHE-PUBLIC", 5),
+            ("HTTP-CACHE-AGE-INVALID", 4),
         ])
         self.assertNotIn(marker, repr(findings))
         self.assertTrue(all(item.path == "http-snapshot" for item in findings))
-        self.assertFalse(rules({**snapshot, "session_cookie_names": []}))
+        self.assertEqual(rules({**snapshot, "session_cookie_names": []}), [("HTTP-CACHE-AGE-INVALID", 4)])
 
     def test_http_session_and_folded_set_cookie(self):
         self.assertEqual(rules(fixture([

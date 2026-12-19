@@ -1,8 +1,15 @@
 """Plain-language guidance for the Windows application."""
 
+from .http_csp import CSP_GUIDANCE
+from .html_review import HTML_GUIDANCE
+from .http_headers import GUIDANCE
+from .web_config import WEB_GUIDANCE
+
 _LEVEL = {"critical": "Критично", "high": "Высокий риск", "medium": "Средний риск", "low": "Низкий риск"}
 
 _DETAILS = {
+    **WEB_GUIDANCE,
+    **HTML_GUIDANCE,
     "ARTIFACT-CREDENTIAL-FILE": (
         "В комплект попал файл, в котором обычно хранят учётные данные.",
         "Исключи файл из сборки. Если секрет уже распространялся, замени его.",
@@ -476,6 +483,8 @@ _SERVER_ISSUES = {
     "large_response": "Превышен допустимый размер ответа.",
 }
 _SERVER_DETAILS = {
+    **CSP_GUIDANCE,
+    **GUIDANCE,
     "CONTAINER-ADMINISTRATIVE-USER": (
         "Приложение в контейнере запускается с правами администратора.",
         "Укажи обычного пользователя, если приложению этого достаточно.",

@@ -19,6 +19,7 @@ from aidefender.rules import RULES, counts
 
 
 SUITES = (
+    "test_html_review", "test_http_headers", "test_http_csp", "test_web_config",
     "test_scan_baseline_cli", "test_framework_source", "test_release_agent", "test_release_android",
     "test_release_review",
     "test_release_packages", "test_release_secrets", "test_release_services",

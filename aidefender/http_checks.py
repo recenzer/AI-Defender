@@ -12,6 +12,8 @@ from collections import defaultdict
 from typing import TypeAlias
 
 from .model import Finding
+from .http_csp import check_csp
+from .http_headers import check_headers
 
 _HEADER_COUNT = 256
 _HEADER_NAME_LENGTH = 128
@@ -23,7 +25,7 @@ _COOKIE_FOLD = re.compile(r",[ \t]*[!#$%&'*+.^_`|~0-9A-Za-z-]+[ \t]*=")
 _DIGITS = re.compile(r"[0-9]+\Z")
 _HTML_TYPES = {"text/html", "application/xhtml+xml"}
 _CSP_DIRECTIVES = frozenset({
-    "base-uri", "connect-src", "default-src", "font-src", "form-action", "frame-ancestors",
+    "base-uri", "child-src", "trusted-types", "connect-src", "default-src", "font-src", "form-action", "frame-ancestors",
     "frame-src", "img-src", "manifest-src", "media-src", "object-src", "sandbox",
     "script-src", "script-src-attr", "script-src-elem", "style-src", "style-src-attr",
     "style-src-elem", "worker-src", "upgrade-insecure-requests", "require-trusted-types-for",
@@ -337,5 +339,7 @@ def check_http_snapshot(snapshot: dict) -> list[Finding]:
     media_types = {value.partition(";")[0].strip().lower() for _, value in headers.get("content-type", [])}
     if 200 <= status < 300 and status not in {204, 205} and media_types and media_types <= _HTML_TYPES:
         findings.extend(_html(headers, block_embedding))
+        findings.extend(check_csp(headers))
     findings.extend(_cookies(scheme, headers, names))
+    findings.extend(check_headers(scheme, status, headers))
     return findings

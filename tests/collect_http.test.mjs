@@ -10,12 +10,17 @@ const base = ['Content-Type', 'text/html; charset=utf-8', 'Set-Cookie', 'session
 test('website projection exports bounded connection facts and uses one observation', async () => {
   let calls = 0;
   const rawHeaders = [...base, 'Referrer-Policy', 'strict-origin', 'Permissions-Policy', 'camera=()',
+    'Access-Control-Allow-Methods', 'GET', 'Access-Control-Allow-Methods', 'POST',
+    'Timing-Allow-Origin', '*', 'X-XSS-Protection', '0',
     'Content-Security-Policy-Report-Only', 'report-uri https://private.test/', 'Set-Cookie', 'other=private'];
   const result = await collectHttpSnapshot({ async observe() {
     calls += 1;
     return { status: 'ok', code: 200, rawHeaders, transport: { protocol: 'TLSv1.3', expires: 1900000000, issuer: 'ignored' } };
   } }, policy, { site: true });
   assert.equal(calls, 1);
+  assert.deepEqual(result.capture.headers.filter(([name]) => name === 'Access-Control-Allow-Methods'),
+    [['Access-Control-Allow-Methods', 'GET'], ['Access-Control-Allow-Methods', 'POST']]);
+  assert.ok(result.capture.headers.some(([name, value]) => name === 'Timing-Allow-Origin' && value === '*'));
   assert.deepEqual(result.transport, { protocol: 'TLSv1.3', expires: 1900000000 });
   assert.ok(result.capture.headers.some(([name, value]) => name === 'Permissions-Policy' && value === 'camera=()'));
   assert.doesNotMatch(JSON.stringify(result), /private|ignored|synthetic/);

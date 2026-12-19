@@ -1,8 +1,15 @@
 """Public rule inventory. The release audit checks this against observed CLI results."""
 
+from .http_csp import CSP_GUIDANCE
+from .html_review import HTML_GUIDANCE
+from .http_headers import GUIDANCE
+from .web_config import WEB_GUIDANCE
+
 RULES = {
     "project": {
         "source": (
+            *WEB_GUIDANCE,
+            *HTML_GUIDANCE,
             "SRC.ASGI.HOST_CHECK_WILDCARD",
             "SRC.C.UNBOUNDED_READ",
             "SRC.DJANGO.CSRF_COOKIE_INSECURE",
@@ -129,6 +136,8 @@ RULES = {
     },
     "infrastructure": {
         "http": (
+            *CSP_GUIDANCE,
+            *GUIDANCE,
             "HTTP-COOKIE-FOLDED",
             "HTTP-HSTS-INVALID",
             "HTTP-HSTS-MISSING",
