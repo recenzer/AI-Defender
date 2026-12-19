@@ -194,6 +194,7 @@ class FrameworkSourceScanTests(unittest.TestCase):
         self.assertCountEqual(
             [(item["path"], item["line"], item["rule"]) for item in report["findings"]],
             [
+                ("django/settings/production.py", 3, "SRC.DJANGO.CORS_ALLOW_ALL"),
                 ("django/settings/production.py", 4, "SRC.PY.CORS_CREDENTIALS_ALL"),
                 ("django/settings/production.py", 5, "SRC.PY.SESSION_COOKIE_JS_READABLE"),
                 ("flask_app.py", 5, "SRC.PY.SESSION_LITERAL_SECRET"),

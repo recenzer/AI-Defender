@@ -10,6 +10,8 @@ const html = new Set(['text/html', 'application/xhtml+xml']);
 const presence = new Set(['cross-origin-opener-policy', 'cross-origin-resource-policy', 'cross-origin-embedder-policy',
   'permissions-policy', 'x-permitted-cross-domain-policies']);
 const siteFields = new Set(['cross-origin-opener-policy', 'cross-origin-resource-policy', 'cross-origin-embedder-policy',
+  'access-control-allow-methods', 'access-control-allow-headers', 'access-control-expose-headers',
+  'timing-allow-origin', 'x-xss-protection',
   'referrer-policy', 'permissions-policy', 'x-permitted-cross-domain-policies', 'x-dns-prefetch-control']);
 const retained = new Set(['strict-transport-security', 'content-type', 'content-security-policy', 'x-frame-options',
   'x-content-type-options', 'cache-control', 'access-control-allow-origin', 'access-control-allow-credentials']);

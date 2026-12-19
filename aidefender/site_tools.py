@@ -45,6 +45,13 @@ _MDN_RULES = {
     "coep-header-invalid": "MDN-COEP-INVALID",
     "corp-header-invalid": "MDN-CORP-INVALID",
 }
+_MDN_EQUIVALENTS = {
+    "MDN-REFERRER-POLICY-INVALID": "HTTP-REFERRER-INVALID",
+    "MDN-REFERRER-POLICY-SHARING": "HTTP-REFERRER-FULL",
+    "MDN-COOP-INVALID": "HTTP-COOP-INVALID",
+    "MDN-COEP-INVALID": "HTTP-COEP-INVALID",
+    "MDN-CORP-INVALID": "HTTP-CORP-INVALID",
+}
 PRESENCE = {
     "coop": "cross-origin-opener-policy", "coep": "cross-origin-embedder-policy",
     "corp": "cross-origin-resource-policy", "permissions": "permissions-policy",
@@ -199,4 +206,6 @@ def analyze_response(snapshot, transport, node, *, now=None):
     # A standard build can inspect the response without the optional site analyzer pack.
     runs = [replace(run, status="skipped", reason="site_tool_optional")
             if run.name in {"csp", "mdn", "nuclei"} and run.reason in {"missing", "platform"} else run for run in runs]
-    return list(dict.fromkeys(findings)), tuple(runs)
+    # Keep the existing MDN diagnostic when available, with offline rules as fallback.
+    covered = {_MDN_EQUIVALENTS.get(item.rule) for item in findings}
+    return [item for item in dict.fromkeys(findings) if item.rule not in covered], tuple(runs)
