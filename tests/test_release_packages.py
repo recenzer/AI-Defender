@@ -6,6 +6,62 @@ from release_fixtures import check_pair, scan_text
 
 
 class PackageConfigTests(unittest.TestCase):
+    def test_supply_chain_policy_controls(self):
+        cases = (
+            ("CFG-NPM-LOCKFILE-IGNORED", ".npmrc", "package-lock=false", "package-lock=true"),
+            ("CFG-NPM-INSTALL-SCRIPTS-ALLOW-ALL", ".npmrc", "dangerously-allow-all-scripts=true",
+             "dangerously-allow-all-scripts=false"),
+            ("CFG-YARN-HARDENED-MODE-DISABLED", ".yarnrc.yml", "enableHardenedMode: false",
+             "enableHardenedMode: true"),
+            ("CFG-YARN-MUTABLE-INSTALLS", ".yarnrc.yml", "enableImmutableInstalls: false",
+             "enableImmutableInstalls: true"),
+            ("CFG-YARN-DEPENDENCY-SCRIPTS-ENABLED", ".yarnrc.yml", "enableScripts: true", "enableScripts: false"),
+            ("CFG-YARN-FORCE-HTTP", ".yarnrc.yml", "enforceUnsafeHttp: true", "enforceUnsafeHttp: false"),
+            ("CFG-PIP-HASH-CHECKING-DISABLED", "pip.ini", "[install]\nno-require-hashes=true",
+             "[install]\nno-require-hashes=false"),
+            ("CFG-PIP-BUILD-ISOLATION-DISABLED", "pip.conf", "[wheel]\nno-build-isolation=1",
+             "[wheel]\nno-build-isolation=0"),
+            ("CFG-UV-UNSAFE-INDEX-STRATEGY", "pyproject.toml", '[tool.uv]\nindex-strategy="unsafe-best-match"',
+             '[tool.uv]\nindex-strategy="first-index"'),
+        )
+        for rule, name, bad, good in cases:
+            check_pair(self, rule, name, bad, good)
+
+    def test_transport_check_in_supported_registry_formats(self):
+        for name, template in (
+            (".yarnrc.yml", 'npmScopes:\n  company:\n    npmRegistryServer: "{}"'),
+            ("pip.ini", "[install]\nindex-url={}"),
+            ("uv.toml", '[[index]]\nname="private"\nurl="{}"'),
+        ):
+            check_pair(self, "CFG-PACKAGE-HTTP-REGISTRY", name, template.format("http://registry.test/simple/"),
+                       template.format("https://registry.test/simple/"))
+            with self.subTest(name=name, host="loopback"):
+                code, report = scan_text(name, template.format("http://127.0.0.1:8000/simple/"))
+                self.assertEqual((code, report["findings"], report["input_gaps"]), (0, [], []))
+
+    def test_policy_scope_overrides_and_opaque_values(self):
+        for name, body in (
+            (".npmrc", "package-lock=false\npackage-lock=true\n# dangerously-allow-all-scripts=true"),
+            (".yarnrc.yml", "plugin:\n  enableHardenedMode: false\n  enforceUnsafeHttp: true"),
+            ("pip.conf", "[help]\nno-build-isolation=true\nno-require-hashes=true"),
+            ("pip.conf", "[global]\nno-index=true\nindex-url=http://unused.registry.test"),
+            ("pyproject.toml", '[tool.other]\nindex-strategy="unsafe-first-match"'),
+        ):
+            with self.subTest(name=name, body=body):
+                code, report = scan_text(name, body)
+                self.assertEqual((code, report["findings"], report["input_gaps"]), (0, [], []))
+
+        for name, body in (
+            (".npmrc", "package-lock=${USE_LOCKFILE}"),
+            (".yarnrc.yml", "enableHardenedMode: ${HARDENED}"),
+            ("pip.conf", "[install]\nno-build-isolation=${BUILD_MODE}"),
+            ("uv.toml", "index-strategy = false"),
+        ):
+            with self.subTest(name=name):
+                code, report = scan_text(name, body)
+                self.assertEqual((code, report["findings"]), (2, []))
+                self.assertEqual([item["rule"] for item in report["input_gaps"]], ["SCAN.INPUT.INCOMPLETE"])
+
     def test_explicit_build_and_install_settings(self):
         for rule, name, bad, good, missing in [
             ("CFG-PACKAGE-TLS-VERIFY-OFF", ".npmrc", "strict-ssl=false", "strict-ssl=true", "strict-ssl="),

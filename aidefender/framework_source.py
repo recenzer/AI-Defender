@@ -61,6 +61,18 @@ def _field(node, key):
     return None
 
 
+def _literal_fields(node):
+    """Resolve the final string fields in one pass, stopping at an opaque overlay."""
+    fields = {}
+    if isinstance(node, ast.Dict):
+        for key, value in zip(reversed(node.keys), reversed(node.values)):
+            if not isinstance(key, ast.Constant):
+                break
+            if isinstance(key.value, str):
+                fields.setdefault(key.value, value)
+    return fields
+
+
 def _literal_secret(node):
     return isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)) and bool(node.value)
 
@@ -79,12 +91,82 @@ def _contains(node, value):
     return any(_literal(item, value) for item in items)
 
 
+def _cross_site(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.lower() == "none"
+
+
+def _cookie_domain(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(node.value.strip(". "))
+
+
+_FLASK_POLICIES = {
+    "SESSION_COOKIE_SECURE": (
+        lambda value: _literal(value, False), "SESSION_COOKIE_INSECURE", "medium",
+        "Flask explicitly allows the session cookie over HTTP.", "Set SESSION_COOKIE_SECURE and enforce HTTPS.",
+    ),
+    "SESSION_COOKIE_SAMESITE": (
+        _cross_site, "SESSION_COOKIE_CROSS_SITE", "medium",
+        "Flask requests cross-site delivery for its session cookie.", "Use Lax or Strict when cross-site sessions are unnecessary.",
+    ),
+    "SESSION_COOKIE_DOMAIN": (
+        _cookie_domain, "SESSION_COOKIE_DOMAIN_SCOPE", "low",
+        "Flask sets an explicit cookie domain that includes its subdomains.", "Use a host-only session cookie unless the subdomains are trusted.",
+    ),
+    "SECRET_KEY_FALLBACKS": (
+        lambda value: any(map(_literal_secret, _items(value))), "LITERAL_FALLBACK_KEY", "high",
+        "Flask embeds a fallback session signing key in source.", "Load fallback keys securely and remove retired keys after rotation.",
+    ),
+    "WTF_CSRF_SECRET_KEY": (
+        _literal_secret, "CSRF_LITERAL_KEY", "high",
+        "Flask-WTF uses a literal key to sign CSRF tokens.", "Load the CSRF signing key from protected configuration and rotate it if shared.",
+    ),
+    "WTF_CSRF_CHECK_DEFAULT": (
+        lambda value: _literal(value, False), "CSRF_DEFAULT_CHECK_OFF", "medium",
+        "Flask-WTF will skip automatic CSRF checks unless an application hook requests them.",
+        "Enable automatic checks by default and exempt only routes with another verified protection.",
+    ),
+    "WTF_CSRF_SSL_STRICT": (
+        lambda value: _literal(value, False), "CSRF_HTTPS_REFERRER_CHECK_OFF", "medium",
+        "Flask-WTF is configured to skip its HTTPS referrer check.", "Enable the referrer check and verify HTTPS forwarding.",
+    ),
+    "WTF_CSRF_METHODS": (
+        lambda value: isinstance(value, (ast.List, ast.Tuple)) and not value.elts, "CSRF_METHODS_EMPTY", "high",
+        "Flask-WTF has an empty list of HTTP methods to protect with CSRF checks.",
+        "Restore protection for state-changing HTTP methods.",
+    ),
+    "MAX_FORM_PARTS": (
+        lambda value: _literal(value, None), "MULTIPART_PART_COUNT_UNLIMITED", "medium",
+        "Flask's multipart form part-count limit is disabled.",
+        "Keep a finite part-count limit appropriate for the largest accepted form.",
+    ),
+    "MAX_FORM_MEMORY_SIZE": (
+        lambda value: _literal(value, None), "MULTIPART_FIELD_SIZE_UNLIMITED", "medium",
+        "Flask's multipart non-file field size limit is disabled.",
+        "Set a finite size limit for non-file fields in multipart forms.",
+    ),
+    "REMEMBER_COOKIE_SECURE": (
+        lambda value: _literal(value, False), "REMEMBER_COOKIE_INSECURE", "medium",
+        "Flask-Login explicitly allows its persistent authentication cookie over HTTP.",
+        "Set REMEMBER_COOKIE_SECURE and enforce HTTPS.",
+    ),
+    "REMEMBER_COOKIE_HTTPONLY": (
+        lambda value: _literal(value, False), "REMEMBER_COOKIE_JS_READABLE", "medium",
+        "Flask-Login explicitly permits browser scripts to read the persistent authentication cookie.",
+        "Keep REMEMBER_COOKIE_HTTPONLY enabled.",
+    ),
+}
+
+
 def _flask_setting(add, value, name):
     if name in _FLASK_SETTINGS:
         expected, report = _FLASK_SETTINGS[name]
         unsafe = _literal_secret(value) if expected is None else _literal(value, expected)
         if unsafe:
             add(value, *report)
+    if name in _FLASK_POLICIES:
+        unsafe, suffix, severity, message, fix = _FLASK_POLICIES[name]
+        if unsafe(value):
+            add(value, f"SRC.FLASK.{suffix}", severity, message, fix)
 
 
 def check_flask_assignment(add, origin, target, value):
@@ -110,8 +192,8 @@ def flask_boolean_override(statement, following):
         and config.attr == later_config.attr == "config"
         and isinstance(config.value, ast.Name) and isinstance(later_config.value, ast.Name)
         and config.value.id == later_config.value.id
-        and any(_literal(before.slice, name) and _literal(after.slice, name)
-                for name in ("SESSION_COOKIE_HTTPONLY", "WTF_CSRF_ENABLED"))
+        and isinstance(before.slice, ast.Constant) and isinstance(before.slice.value, str)
+        and _literal(after.slice, before.slice.value)
     )
 
 
@@ -119,7 +201,7 @@ def check_framework_call(add, origin, call, function):
     if function in {"@flask.config.update", "@flask.config.from_mapping"}:
         mapping = call.args[0] if len(call.args) == 1 else None
         has_overlay = any(arg.arg is None for arg in call.keywords)
-        for name in _FLASK_SETTINGS:
+        for name in (*_FLASK_SETTINGS, *_FLASK_POLICIES):
             value = _argument(call, name)
             if value is None and not has_overlay:
                 value = _field(mapping, name)
@@ -150,6 +232,21 @@ def check_framework_call(add, origin, call, function):
             setting = _field(options, field)
             if _literal(setting, False):
                 add(setting, rule, severity, message, remediation)
+        if not _literal(_field(options, "verify_signature"), False):
+            for claim, target, label in (
+                ("aud", "audience", "audience"),
+                ("iss", "issuer", "issuer"),
+                ("sub", "subject", "subject"),
+                ("nbf", None, "not-before time"),
+            ):
+                setting = _field(options, f"verify_{claim}")
+                expected = _argument(call, target) if target else None
+                if _literal(setting, False) and (
+                    not target or expected is not None and not _literal(expected, None)
+                ):
+                    add(setting, f"SRC.PYJWT.{claim.upper()}_VALIDATION_DISABLED", "medium",
+                        f"PyJWT explicitly skips validation of the token's {label}.",
+                        f"Keep {label} validation enabled and verify the claims required by the application.")
     elif function in {"jwt.encode", "jwt.api_jwt.encode"}:
         key = _argument(call, "key", 1)
         if _literal_secret(key):
@@ -171,10 +268,20 @@ def _check_asgi_middleware(add, call, middleware):
         credentials = _argument(call, "allow_credentials", 4)
         origins = _argument(call, "allow_origins", 1)
         regex = _argument(call, "allow_origin_regex", 5)
-        if _literal(credentials, True) and (
+        broad = (
             _contains(origins, "*") or any(_literal(regex, pattern) for pattern in (".*", "^.*$", ".+", "^.+$"))
-        ):
-            add(credentials, *_CORS_CREDENTIALS)
+        )
+        if broad:
+            if _literal(credentials, True):
+                add(credentials, *_CORS_CREDENTIALS)
+            else:
+                add(origins if _contains(origins, "*") else regex, "SRC.ASGI.CORS_ALL_ORIGINS", "medium",
+                    "ASGI CORS middleware accepts requests from arbitrary origins.",
+                    "List trusted origins explicitly unless the API is intentionally public.")
+        elif _literal(credentials, True) and _contains(origins, "null"):
+            add(origins, "SRC.ASGI.CORS_NULL_WITH_CREDENTIALS", "high",
+                "ASGI CORS middleware permits credentialed requests from opaque origins serialized as null.",
+                "Remove the null origin and allow only verified application origins.")
     elif middleware == "host":
         hosts = _argument(call, "allowed_hosts", 1)
         if _contains(hosts, "*"):
@@ -185,6 +292,21 @@ def _check_asgi_middleware(add, call, middleware):
         key = _argument(call, "secret_key", 1)
         if _literal_secret(key):
             add(key, *_SESSION_SECRET)
+        https = _argument(call, "https_only", 6)
+        same_site = _argument(call, "same_site", 5)
+        domain = _argument(call, "domain", 7)
+        if _literal(https, False):
+            add(https, "SRC.ASGI.SESSION_COOKIE_INSECURE", "medium",
+                "ASGI session middleware explicitly allows its cookie over HTTP.",
+                "Set https_only=True and enforce HTTPS.")
+        if _cross_site(same_site):
+            add(same_site, "SRC.ASGI.SESSION_COOKIE_CROSS_SITE", "medium",
+                "ASGI session middleware requests cross-site cookie delivery.",
+                "Use same_site='lax' or 'strict' unless cross-site sessions are required.")
+        if _cookie_domain(domain):
+            add(domain, "SRC.ASGI.SESSION_COOKIE_DOMAIN_SCOPE", "low",
+                "ASGI session middleware assigns a cookie domain that includes subdomains.",
+                "Omit domain for a host-only cookie unless all subdomains are trusted.")
 
 
 def django_framework_findings(path, settings):

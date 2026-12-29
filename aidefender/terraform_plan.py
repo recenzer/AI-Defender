@@ -11,6 +11,7 @@ from ipaddress import ip_network
 import re
 
 from .model import Finding
+from .terraform_safeguards import SAFEGUARDS
 
 _UNKNOWN = object()
 _FORMAT = re.compile(r"1\.[0-9]+\Z")
@@ -24,10 +25,15 @@ _OTHER_ACTIONS = {("no-op",), ("read",), ("delete",), ("forget",)}
 _SECURITY_GROUPS = {"aws_security_group", "aws_default_security_group", "aws_security_group_rule", "aws_vpc_security_group_ingress_rule"}
 _S3_BLOCK = {"aws_s3_account_public_access_block", "aws_s3_bucket_public_access_block"}
 _S3_ACL = {"aws_s3_bucket_acl", "aws_s3_bucket"}
+_EBS_DELETE_VALUES = {
+    # The AWS provider resets these regional account controls on destroy.
+    "aws_ebs_encryption_by_default": {"enabled": False},
+    "aws_ebs_snapshot_block_public_access": {"state": "unblocked"},
+}
 _AWS_SETTINGS = {
     "aws_db_instance", "aws_cloudtrail", "aws_instance", "aws_eks_cluster", "aws_lambda_function_url",
 }
-_MANAGED = _SECURITY_GROUPS | _S3_BLOCK | _S3_ACL | _AWS_SETTINGS
+_MANAGED = _SECURITY_GROUPS | _S3_BLOCK | _S3_ACL | _AWS_SETTINGS | SAFEGUARDS.keys()
 _BLOCK_FIELDS = {
     "block_public_acls": "TF-S3-BLOCK-PUBLIC-ACLS-OFF",
     "ignore_public_acls": "TF-S3-IGNORE-PUBLIC-ACLS-OFF",
@@ -339,6 +345,70 @@ def _actions(change: dict) -> tuple[str, ...]:
     return tuple(actions)
 
 
+def _safeguard_value(data: dict, mask: dict, path: tuple[str, ...], required_member: str | None):
+    for field in path[:-1]:
+        marker = mask.get(field, False)
+        if data.get(field) in (None, []) and marker in (False, None, []):
+            return None
+        block = _aws_block(data, mask, field)
+        if block is None:
+            return _UNKNOWN
+        data, mask = block
+    field = path[-1]
+    if required_member is not None:
+        items, gap = _items(data, mask, field, _SOURCE_COUNT)
+        if any(value == required_member and marker is False for value, marker in items):
+            return True
+        if gap or any(marker is not False or not isinstance(value, str) for value, marker in items):
+            return _UNKNOWN
+        return False if field in data else None
+    return _value(data, mask, field)
+
+
+def _declared_safeguards(kind: str, data: dict, mask: dict, line: int) -> list[Finding]:
+    findings = []
+    unresolved = False
+    for safeguard in SAFEGUARDS.get(kind, ()):
+        gate = None
+        if safeguard.requires:
+            field, expected = safeguard.requires
+            gate = _value(data, mask, field)
+            if gate is not _UNKNOWN and (type(gate) is not type(expected) or gate != expected):
+                continue
+        value = _safeguard_value(data, mask, safeguard.path, safeguard.required_member)
+        if value is _UNKNOWN:
+            unresolved = True
+            continue
+        risky = any(type(value) is type(insecure) and value == insecure for insecure in safeguard.insecure)
+        if risky:
+            if gate is _UNKNOWN:
+                unresolved = True
+            else:
+                findings.append(_finding(safeguard.rule, safeguard.severity, line,
+                                         safeguard.message, safeguard.remediation))
+    if unresolved:
+        findings.append(_gap(line))
+    return findings
+
+
+def _resource_findings(kind: str, data: dict, mask: dict, line: int, creating: bool) -> list[Finding]:
+    if kind in _SECURITY_GROUPS:
+        return _security_group(kind, data, mask, line)
+    if kind in _S3_BLOCK:
+        return _s3_block(data, mask, line)
+    if kind in _AWS_FLAGS:
+        return _aws_flags(kind, data, mask, line)
+    if kind == "aws_instance":
+        return _ec2_metadata(data, mask, line)
+    if kind == "aws_eks_cluster":
+        return _eks_endpoint(data, mask, line, creating=creating)
+    if kind == "aws_lambda_function_url":
+        return _lambda_url(data, mask, line)
+    if kind in _S3_ACL:
+        return _s3_acl(kind, data, mask, line)
+    return []
+
+
 def _check_change(resource: dict, line: int) -> list[Finding]:
     if not isinstance(resource, dict):
         raise _invalid()
@@ -358,6 +428,8 @@ def _check_change(resource: dict, line: int) -> list[Finding]:
         return [_finding("TF-S3-ACCESS-BLOCK-DELETE", "medium", line,
                          "The plan deletes an S3 Public Access Block configuration.",
                          "Keep the safeguard or verify protective policy remains enforced at another scope before deletion.")]
+    if actions == ("delete",) and kind in _EBS_DELETE_VALUES:
+        return _declared_safeguards(kind, _EBS_DELETE_VALUES[kind], {}, line)
     if actions in _OTHER_ACTIONS:
         return []
     if actions not in _AFTER_ACTIONS:
@@ -366,19 +438,8 @@ def _check_change(resource: dict, line: int) -> list[Finding]:
     mask = change.get("after_unknown", {})
     if not isinstance(data, dict) or not isinstance(mask, dict):
         return [_gap(line)]
-    if kind in _SECURITY_GROUPS:
-        return _security_group(kind, data, mask, line)
-    if kind in _S3_BLOCK:
-        return _s3_block(data, mask, line)
-    if kind in _AWS_FLAGS:
-        return _aws_flags(kind, data, mask, line)
-    if kind == "aws_instance":
-        return _ec2_metadata(data, mask, line)
-    if kind == "aws_eks_cluster":
-        return _eks_endpoint(data, mask, line, creating="create" in actions)
-    if kind == "aws_lambda_function_url":
-        return _lambda_url(data, mask, line)
-    return _s3_acl(kind, data, mask, line)
+    checks = _resource_findings(kind, data, mask, line, creating="create" in actions)
+    return list(dict.fromkeys(checks + _declared_safeguards(kind, data, mask, line)))
 
 
 def check_terraform_plan(data: dict) -> list[Finding]:

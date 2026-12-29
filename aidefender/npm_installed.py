@@ -288,7 +288,11 @@ def _compare(folder, slot, expected, audit):
                     raise _Incomplete("unsupported_installed_path")
                 seen.add(relative.lower())
                 if stat.S_ISDIR(_entry(path).st_mode):
-                    dirs.append((path, relative + "/"))
+                    if relative in expected:
+                        missing.discard(relative)
+                        audit.issue("package_file_replaced_by_directory", path=f"{slot}/{relative}")
+                    else:
+                        dirs.append((path, relative + "/"))
                 elif relative not in expected:
                     audit.issue("extra_package_file", path=f"{slot}/{relative}")
                 else:

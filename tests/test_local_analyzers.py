@@ -12,10 +12,11 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from aidefender.image_audit import coalesce_dependencies
+from aidefender.image_audit import coalesce_dependencies, database_date
 from aidefender.model import DependencyFinding, Finding
 from aidefender.reports import DependencyGroup, _report
 from aidefender.scan import scan_project
+from aidefender.tool_files import verified_tool
 from aidefender.workflow_audit import _parsed
 
 def _encoded(value):
@@ -194,7 +195,12 @@ class NativeLocalAuditTests(unittest.TestCase):
         image_fixture(self.root / "original.tar")
         image_fixture(self.root / "oci.tar", oci=True)
         image_fixture(self.root / "updated.tar", version="3.0.17-1~deb12u3")
-        result = scan_project(self.root, local_analyzers=True)
+        # Test matching against the prepared database as of its actual date.
+        # The separate stale-database test exercises the real freshness policy.
+        updated = database_date(verified_tool("trivy").parent / "cache")
+        with patch("aidefender.image_audit.datetime", wraps=datetime) as clock:
+            clock.now.return_value = updated
+            result = scan_project(self.root, local_analyzers=True)
         self.assertFalse(result.incomplete, result.tools)
         report = next(tool for tool in result.tools if tool.name == "trivy")
         self.assertEqual(report.inputs, 3)

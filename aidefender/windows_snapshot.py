@@ -4,6 +4,7 @@ Expected provenance: Windows Firewall profile settings from ``ActiveStore``
 and Microsoft Defender Antivirus status fields from one captured host. This
 review does not verify active network categories, service health, individual
 firewall rules, tamper or EDR policy, endpoint ownership, or other AV products.
+Some checks need additional optional fields from the same providers.
 """
 
 from __future__ import annotations
@@ -19,6 +20,12 @@ _DEFENDER_FLAGS = (
     ("AMServiceEnabled", "WINDOWS-DEFENDER-SERVICE-OFF", "The active-mode snapshot reports the Defender antimalware service disabled."),
     ("AntivirusEnabled", "WINDOWS-DEFENDER-AV-OFF", "The active-mode snapshot reports Defender Antivirus disabled."),
     ("RealTimeProtectionEnabled", "WINDOWS-DEFENDER-REALTIME-OFF", "The active-mode snapshot reports Defender real-time protection disabled."),
+)
+_OPTIONAL_DEFENDER_FLAGS = (
+    ("BehaviorMonitorEnabled", "WINDOWS-DEFENDER-BEHAVIOR-OFF",
+     "The active-mode snapshot reports Defender behavior monitoring disabled."),
+    ("IoavProtectionEnabled", "WINDOWS-DEFENDER-DOWNLOAD-SCAN-OFF",
+     "The active-mode snapshot reports Defender scanning of downloads and attachments disabled."),
 )
 
 
@@ -84,6 +91,10 @@ def _firewall(data: dict | None) -> tuple[list[Finding], bool]:
                                      "Use Block by default and add explicit inbound rules for required traffic."))
         elif action != "block":
             incomplete = True
+        if enabled is True and _firewall_enabled(profile.get("LogBlocked")) is False:
+            findings.append(_finding("WINDOWS-FIREWALL-DROP-LOGGING-OFF", "low", line,
+                                     f"Windows Firewall dropped packet logging is disabled for the {label} profile.",
+                                     "Enable dropped packet logging or verify equivalent network visibility."))
     return findings, incomplete or seen != set(_PROFILES)
 
 
@@ -106,6 +117,16 @@ def _defender(data: dict | None) -> tuple[list[Finding], bool]:
         elif not status:
             findings.append(_finding(rule, "high", 1, message,
                                      "Verify the report and restore the expected protection through the authorized management policy."))
+    if data.get("AntivirusEnabled") is True:
+        for field, rule, message in _OPTIONAL_DEFENDER_FLAGS:
+            if data.get(field) is False:
+                findings.append(_finding(rule, "medium", 1, message,
+                                         "Restore the expected protection through the authorized management policy."))
+        age = data.get("AntivirusSignatureAge")
+        if type(age) is int and 7 < age <= 65535:
+            findings.append(_finding("WINDOWS-DEFENDER-SIGNATURES-STALE", "medium", 1,
+                                     "Defender Antivirus reports signatures more than seven days old or never updated.",
+                                     "Verify the configured security intelligence update channel and confirm updates succeed."))
     return findings, incomplete
 
 

@@ -87,6 +87,14 @@ def _core_checks(review: _Review) -> None:
         review.report("PHP-URL-INCLUDE-ENABLED", "high",
                       "Both INI settings required for PHP URL-aware includes are enabled.",
                       "Disable allow_url_include and load executable code only from trusted deployment files.")
+    if review.ini.get("expose_php") is not None and review.enabled("expose_php"):
+        review.report("PHP-VERSION-HEADER-ENABLED", "low",
+                      "This production runtime enables PHP version advertising.",
+                      "Disable expose_php where version advertisement is unnecessary and verify the actual HTTP headers.")
+    if review.ini.get("zend.exception_ignore_args") is not None and review.enabled("zend.exception_ignore_args") is False:
+        review.report("PHP-EXCEPTION-ARGUMENTS-RETAINED", "medium",
+                      "PHP keeps function arguments in exception traces in this production runtime.",
+                      "Enable zend.exception_ignore_args and sanitize custom logs and diagnostic output.")
 
 
 def _session_checks(review: _Review, https_only: bool | None) -> None:
@@ -110,6 +118,11 @@ def _session_checks(review: _Review, https_only: bool | None) -> None:
                       "Use native session cookies and verify how the application transports session IDs.")
     if cookies is not True:
         return
+    cookie_domain = review.ini.get("session.cookie_domain")
+    if cookie_domain and re.fullmatch(r"\.?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", cookie_domain.strip()):
+        review.report("PHP-SESSION-COOKIE-DOMAIN-SHARED", "low",
+                      "This native session configuration sets a Domain attribute, which can include subdomains.",
+                      "Use a host-only session cookie unless related hosts are trusted to share it.")
     if https_only is None:
         review.incomplete = True
     if https_only is not True:

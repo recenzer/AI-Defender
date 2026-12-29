@@ -14,6 +14,13 @@ _PG_QUOTED = re.compile(r'"((?:[^"]|"")*)"')
 _PG_TOKEN = r'(?:[^ \t\r#",]+|"(?:[^"]|"")*")+'
 _PG_FIELD = re.compile(rf'{_PG_TOKEN}(?:,[ \t\r]*{_PG_TOKEN})*')
 _ELASTIC_SECURITY = ("xpack", "xpack.security", "xpack.security.enabled")
+_ELASTIC_TRANSPORT_TLS = "xpack.security.transport.ssl.enabled"
+_ELASTIC_TRANSPORT_VERIFY = "xpack.security.transport.ssl.verification_mode"
+_ELASTIC_CHECK_KEYS = {"xpack.security.enabled", _ELASTIC_TRANSPORT_TLS, _ELASTIC_TRANSPORT_VERIFY, "discovery.type"}
+_REDIS_SETTINGS = {
+    "bind", "protected-mode", "port", "tls-port", "tls-auth-clients",
+    "cluster-enabled", "tls-cluster", "tls-replication", "replicaof", "slaveof",
+}
 
 
 def _gap(path, line=1):
@@ -108,14 +115,17 @@ def _redis(path, text):
     results = []
     for line, raw in enumerate(text.splitlines(), 1):
         fields = raw.strip().split(None, 1)
-        if not fields or fields[0].lower() not in {"bind", "protected-mode", "port", "tls-port", "tls-auth-clients"}:
+        if not fields or fields[0].lower() not in _REDIS_SETTINGS:
             continue
         key = fields[0].lower()
+        if key == "slaveof":
+            key = "replicaof"
         try:
             values = shlex.split(fields[1]) if len(fields) == 2 else []
         except ValueError:
             values = []
-        if not values or (key != "bind" and len(values) != 1):
+        expected = 2 if key == "replicaof" else 1
+        if not values or (key != "bind" and len(values) != expected):
             results.append(_gap(path, line))
             settings.pop(key, None)
             continue
@@ -147,6 +157,28 @@ def _redis(path, text):
             "The Redis TLS listener accepts clients without a certificate.",
             "Require client certificates where mutual TLS is intended, or verify another strong client authentication method.",
         ))
+    if ports.get("tls-port"):
+        if "port" in settings and ports.get("port") and any(
+            address.removeprefix("-") in {"0.0.0.0", "::", "*"} for address in bind
+        ):
+            results.append(Finding(
+                "CFG-REDIS-PARALLEL-PLAINTEXT-LISTENER", "medium", path, settings["port"][0],
+                "Redis enables TLS alongside an explicit plaintext port on a wildcard address.",
+                "Set port 0 for TLS-only clients and bind only to required interfaces.",
+            ))
+        cluster = settings.get("cluster-enabled", (0, [""]))[1][0].lower()
+        peer = settings.get("replicaof", (0, ["", ""]))[1]
+        for key, active, rule, message, fix in (
+            ("tls-cluster", cluster == "yes", "CLUSTER-PLAINTEXT",
+             "Redis Cluster explicitly disables TLS for traffic between cluster nodes.",
+             "Configure certificates on all nodes and enable tls-cluster."),
+            ("tls-replication", peer != ["", ""] and [part.lower() for part in peer] != ["no", "one"],
+             "REPLICATION-PLAINTEXT", "Redis explicitly disables TLS for its outgoing replication connection.",
+             "Configure certificate trust and enable tls-replication for the replica."),
+        ):
+            line, option = settings.get(key, (0, [""]))
+            if active and option[0].lower() == "no":
+                results.append(Finding("CFG-REDIS-" + rule, "medium", path, line, message, fix))
     return results
 
 
@@ -178,29 +210,64 @@ def _grafana(path, text):
             "Grafana disables HTML sanitization in text panels.",
             "Restore HTML sanitization and review who can edit dashboards.",
         ))
+    if setting("auth.proxy", "enabled") == "true" and not setting("auth.proxy", "whitelist"):
+        results.append(Finding(
+            "CFG-GRAFANA-AUTH-PROXY-NO-ALLOWLIST", "medium", path, 1,
+            "Grafana accepts authentication proxy headers without an application-side source allowlist.",
+            "Allowlist the trusted proxy and ensure it replaces client-supplied identity headers.",
+        ))
+    if (setting("auth.generic_oauth", "enabled") == "true"
+            and setting("auth.generic_oauth", "tls_skip_verify_insecure") == "true"):
+        results.append(Finding(
+            "CFG-GRAFANA-OAUTH-TLS-VERIFY-OFF", "high", path, 1,
+            "Grafana skips certificate verification for its enabled generic OAuth provider.",
+            "Enable TLS verification and configure trust for the provider's certificate authority.",
+        ))
     return results
 
 
 def _elastic(path, docs):
-    candidates = []
+    settings = {}
+    results = []
     for doc in docs:
         for entry in doc:
             key = ".".join(entry.path)
             if entry.opaque and key in _ELASTIC_SECURITY:
                 return [_gap(path, entry.line)]
-            if key == "xpack.security.enabled":
-                candidates.append(entry)
-    if not candidates:
-        return []
-    if len(docs) != 1 or len(candidates) != 1 or candidates[0].value not in ("true", "false"):
-        return [_gap(path, candidates[0].line)]
-    if candidates[0].value == "false":
+            if key not in _ELASTIC_CHECK_KEYS:
+                continue
+            if len(docs) != 1 or key in settings or entry.opaque:
+                return [_gap(path, entry.line)]
+            settings[key] = entry
+    security = settings.get("xpack.security.enabled")
+    if security and security.value not in {"true", "false"}:
+        return [_gap(path, security.line)]
+    if security and security.value == "false":
         return [Finding(
-            "CFG-ELASTIC-SECURITY-OFF", "high", path, candidates[0].line,
+            "CFG-ELASTIC-SECURITY-OFF", "high", path, security.line,
             "Elasticsearch explicitly disables its built-in security features.",
             "Enable xpack.security.enabled and configure authentication, authorization and TLS for the cluster.",
         )]
-    return []
+    transport = settings.get(_ELASTIC_TRANSPORT_TLS)
+    if transport is None:
+        return []
+    if transport.value not in {"true", "false"}:
+        return [_gap(path, transport.line)]
+    verification = settings.get(_ELASTIC_TRANSPORT_VERIFY)
+    discovery = settings.get("discovery.type")
+    if transport.value == "true" and verification and verification.value == "none":
+        results.append(Finding(
+            "CFG-ELASTIC-TRANSPORT-VERIFY-OFF", "high", path, verification.line,
+            "Elasticsearch enables inter-node TLS but disables peer certificate verification.",
+            "Enable certificate verification and configure trust for authorized nodes.",
+        ))
+    if transport.value == "false" and security and discovery and discovery.value == "multi-node":
+        results.append(Finding(
+            "CFG-ELASTIC-TRANSPORT-TLS-OFF", "high", path, transport.line,
+            "Elasticsearch explicitly disables inter-node TLS in a multi-node security configuration.",
+            "Enable transport TLS with trusted certificates on all cluster nodes.",
+        ))
+    return results
 
 
 def scan_service_config(path, text, parse_yaml):

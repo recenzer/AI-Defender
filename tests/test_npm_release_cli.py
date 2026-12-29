@@ -131,3 +131,13 @@ class NpmReleaseCliTests(unittest.TestCase):
         self.assert_missing_evidence(self.blob, "archive_or_file_unavailable", _SLOT)
         self.source.write_bytes(_SOURCE)
         self.assert_cli("passed")
+
+    def test_package_file_replaced_by_directory(self):
+        self.source.unlink()
+        self.source.mkdir()
+        (self.source / "index.js").write_bytes(_SOURCE)
+        self.assert_cli("blocked", "package_file_replaced_by_directory", f"{_SLOT}/index.js")
+        self.assert_missing_evidence(self.blob, "archive_or_file_unavailable", _SLOT)
+        self.source.rename(self.scratch / "directory")
+        self.source.write_bytes(_SOURCE)
+        self.assert_cli("passed")

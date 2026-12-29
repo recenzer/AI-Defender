@@ -27,6 +27,10 @@ _CHUNK = 64 * 1024
 _END = struct.Struct("<4s4H2LH")
 _DEVICES = re.compile(r"(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", re.ASCII | re.IGNORECASE)
 _HASHES = {"sha256": hashlib.sha256, "sha384": hashlib.sha384, "sha512": hashlib.sha512}
+_NAME = re.compile(r"[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?", re.ASCII | re.IGNORECASE)
+_TAG = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*", re.ASCII | re.IGNORECASE)
+_NUMERIC_VERSION = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,12}){0,31}", re.ASCII)
+_DATA_SCHEMES = {"purelib", "platlib", "headers", "scripts", "data"}
 
 
 class _Incomplete(Exception):
@@ -126,8 +130,9 @@ def _member_chunks(archive, info):
         raise _Incomplete("invalid_wheel_member_length")
 
 
-def _check_metadata(archive, files, record):
+def _read_metadata(archive, files, record):
     root = record.rsplit("/", 1)[0]
+    metadata = {}
     for leaf, fields in (("WHEEL", ("Wheel-Version",)), ("METADATA", ("Metadata-Version", "Name", "Version"))):
         path = f"{root}/{leaf}"
         if path not in files or files[path].file_size > _MAX_RECORD:
@@ -137,6 +142,115 @@ def _check_metadata(archive, files, record):
             raise _Incomplete("invalid_wheel_metadata")
         if leaf == "WHEEL" and headers["Wheel-Version"] != "1.0":
             raise _Incomplete("unsupported_wheel_version")
+        metadata[leaf] = headers
+    return metadata
+
+
+def _canonical_name(raw):
+    return re.sub(r"[-_.]+", "-", raw).lower()
+
+
+def _numeric_version(raw):
+    if not _NUMERIC_VERSION.fullmatch(raw):
+        return None
+    parts = [int(part) for part in raw.split(".")]
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
+    return parts
+
+
+def _different_versions(left, right):
+    left = _numeric_version(left)
+    right = _numeric_version(right)
+    # Compare versions with an unambiguous interpretation without requiring a
+    # PEP 440 library or guessing about historical wheel naming conventions.
+    return left is not None and right is not None and left != right
+
+
+def _wheel_filename(path):
+    parts = path.stem.split("-")
+    if (len(parts) not in {5, 6} or not _NAME.fullmatch(parts[0]) or not parts[1] or
+            not all(_TAG.fullmatch(part) for part in parts[-3:])):
+        # A pinned archive may be stored locally under an arbitrary filename.
+        return None
+    if len(parts) == 6 and not re.fullmatch(r"[0-9][a-zA-Z0-9_]*", parts[2]):
+        return None
+    return parts[:2], parts[2] if len(parts) == 6 else None, parts[-3:]
+
+
+def _tag_mismatch(declared, filename_tags):
+    if not declared:
+        return False
+    groups = [set(part.lower().split(".")) for part in filename_tags]
+    expected_count = len(groups[0]) * len(groups[1]) * len(groups[2])
+    expanded = {str(tag).strip().lower() for tag in declared}
+    for tag in expanded:
+        parts = tag.split("-")
+        if len(parts) != 3 or any(part not in group for part, group in zip(parts, groups)):
+            return True
+    return len(expanded) != expected_count
+
+
+def _mismatch(issues, code, name):
+    if len(issues) >= _MAX_ISSUES:
+        raise _Incomplete("wheel_issue_limit")
+    issues.append({"status": "mismatch", "code": code, "path": redact_credentials(name)})
+
+
+def _check_identity(path, record, metadata, issues):
+    root = record.rsplit("/", 1)[0]
+    dist = root.removesuffix(".dist-info")
+    name, separator, version = dist.rpartition("-")
+    wheel = metadata["WHEEL"]
+    package = metadata["METADATA"]
+    if separator:
+        if (_canonical_name(name) != _canonical_name(str(package["Name"]).strip()) or
+                _different_versions(version, str(package["Version"]).strip())):
+            _mismatch(issues, "wheel_metadata_identity_mismatch", f"{root}/METADATA")
+    filename = _wheel_filename(path)
+    if filename is not None:
+        (filename_name, filename_version), build, tags = filename
+        if (not separator or _canonical_name(name) != _canonical_name(filename_name)
+                or _different_versions(version, filename_version)):
+            _mismatch(issues, "wheel_filename_identity_mismatch", root)
+        if _tag_mismatch(wheel.get_all("Tag"), tags):
+            _mismatch(issues, "wheel_filename_tag_mismatch", f"{root}/WHEEL")
+        builds = wheel.get_all("Build", [])
+        if builds and [str(value).strip() for value in builds] != [build]:
+            _mismatch(issues, "wheel_filename_build_mismatch", f"{root}/WHEEL")
+
+
+def _install_key(path):
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _check_install_layout(files, record, wheel, issues):
+    root = record.rsplit("/", 1)[0]
+    data = root.removesuffix(".dist-info") + ".data"
+    root_is_pure = str(wheel.get("Root-Is-Purelib", "")).strip().lower()
+    library = {"true": "purelib", "false": "platlib"}.get(root_is_pure)
+    # RECORD itself also occupies a destination even though its hash is omitted.
+    root_paths = {_install_key(name) for name in (*files, record) if not name.split("/", 1)[0].endswith(".data")}
+    root_directories = set()
+    for path in root_paths:
+        while "/" in path:
+            path = path.rsplit("/", 1)[0]
+            root_directories.add(path)
+    for name in sorted(files):
+        folder, _, local_path = name.partition("/")
+        if not folder.endswith(".data") or not local_path:
+            continue
+        scheme, _, destination = local_path.partition("/")
+        if folder != data or scheme not in _DATA_SCHEMES or not destination:
+            _mismatch(issues, "wheel_invalid_data_install_scheme", name)
+        elif scheme == library:
+            target = _install_key(destination)
+            ancestors = [target]
+            while "/" in target:
+                target = target.rsplit("/", 1)[0]
+                ancestors.append(target)
+            if ancestors[0] in root_directories or any(parent in root_paths for parent in ancestors):
+                _mismatch(issues, "wheel_install_destination_collision", name)
 
 
 def _records(raw, record):
@@ -171,16 +285,11 @@ def _records(raw, record):
 
 
 def _compare(archive, files, records, issues):
-    def mismatch(code, name):
-        if len(issues) >= _MAX_ISSUES:
-            raise _Incomplete("wheel_issue_limit")
-        issues.append({"status": "mismatch", "code": code, "path": redact_credentials(name)})
-
     verified = 0
     for name in sorted(files.keys() - records.keys()):
-        mismatch("wheel_record_unlisted_file", name)
+        _mismatch(issues, "wheel_record_unlisted_file", name)
     for name in sorted(records.keys() - files.keys()):
-        mismatch("wheel_record_missing_file", name)
+        _mismatch(issues, "wheel_record_missing_file", name)
     for name in sorted(files.keys() & records.keys()):
         algorithm, digest, size = records[name]
         hasher = _HASHES[algorithm]()
@@ -189,9 +298,9 @@ def _compare(archive, files, records, issues):
             length += len(chunk)
             hasher.update(chunk)
         if length != size:
-            mismatch("wheel_record_size_mismatch", name)
+            _mismatch(issues, "wheel_record_size_mismatch", name)
         if hasher.digest() != digest:
-            mismatch("wheel_record_hash_mismatch", name)
+            _mismatch(issues, "wheel_record_hash_mismatch", name)
         elif length == size:
             verified += 1
     return verified
@@ -219,7 +328,9 @@ def audit_wheel(path: Path | None, expected_sha256: str | None):
                 record = _record_name(files)
                 records = _records(b"".join(_member_chunks(archive, files.pop(record))), record)
                 verified = _compare(archive, files, records, issues)
-                _check_metadata(archive, files, record)
+                metadata = _read_metadata(archive, files, record)
+                _check_identity(path, record, metadata, issues)
+                _check_install_layout(files, record, metadata["WHEEL"], issues)
     except _Incomplete as error:
         issues.append({"status": "incomplete", "code": str(error)})
     except (OSError, EOFError, ValueError, RuntimeError, csv.Error, struct.error,

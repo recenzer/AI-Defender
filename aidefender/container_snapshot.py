@@ -16,6 +16,36 @@ _CREDENTIAL_SOURCE = re.compile(
     r"|(?:root|home/(?!\.\./)[^/]+)/(?:\.ssh(?:/id_(?:rsa|dsa|ecdsa|ecdsa_sk|ed25519|ed25519_sk|mldsa44_ed25519))?"
     r"|\.aws(?:/credentials)?|\.kube(?:/config)?|\.docker(?:/config\.json)?))"
 )
+_DEVICE_ALL = re.compile(r"a[ \t]+\*:\*[ \t]+(?:rwm|rmw|wrm|wmr|mrw|mwr)", re.ASCII)
+_HOST_DEVICES = {"/dev/mem", "/dev/kmem", "/dev/port", "/dev/kmsg"}
+
+
+def _linux_hardening(host, report):
+    if host.get("CgroupnsMode") == "host":
+        report("CONTAINER-HOST-CGROUPNS", "medium", "The container shares the host cgroup namespace.",
+               "Use a private cgroup namespace unless host visibility is needed and reviewed.")
+    if host.get("ReadonlyRootfs") is False:
+        report("CONTAINER-WRITABLE-ROOT", "low", "The container has a writable root filesystem.",
+               "Use a read-only root filesystem with dedicated writable mounts where compatible.")
+    pid_mode = host.get("PidMode")
+    if isinstance(pid_mode, str) and pid_mode.startswith("container:") and pid_mode.removeprefix("container:"):
+        report("CONTAINER-PEER-PID-NAMESPACE", "medium", "The container joins another container's process namespace.",
+               "Use a private process namespace unless the two workloads share a reviewed trust boundary.")
+    if host.get("Privileged") is not True:
+        if host.get("MaskedPaths") == [] and host.get("ReadonlyPaths") == []:
+            report("CONTAINER-SYSTEM-PATHS-UNCONFINED", "medium", "Both masked and read-only system path lists are empty.",
+                   "Keep the Docker default protection for system paths or provide a reviewed restrictive policy.")
+        rules = host.get("DeviceCgroupRules")
+        if isinstance(rules, list) and len(rules) <= 1024 and any(
+                isinstance(rule, str) and _DEVICE_ALL.fullmatch(rule.strip()) for rule in rules):
+            report("CONTAINER-DEVICE-ACCESS-ALL", "high", "A device cgroup rule grants access to all device types and numbers.",
+                   "Allow only reviewed, workload-specific devices and access modes.")
+        devices = host.get("Devices")
+        if isinstance(devices, list) and len(devices) <= 1024 and any(
+                isinstance(device, dict) and isinstance(device.get("PathOnHost"), str)
+                and device["PathOnHost"] in _HOST_DEVICES for device in devices):
+            report("CONTAINER-SENSITIVE-HOST-DEVICE", "high", "The container explicitly receives a sensitive host device.",
+                   "Remove unnecessary access to host memory, I/O ports and kernel log devices.")
 
 
 def _review_ports(network, report):
@@ -102,6 +132,10 @@ def _review(container, index):
         if field == "CapAdd" and any(item.upper().removeprefix("CAP_") in {"ALL", "SYS_ADMIN"} for item in (raw or ())):
             report("CONTAINER-BROAD-CAPABILITY", "high", "Broad Linux capabilities are explicitly added.",
                    "Drop unnecessary capabilities and document those that must remain.")
+        if field == "CapAdd" and platform == "linux" and host.get("Privileged") is not True and any(
+                item.upper().removeprefix("CAP_") in {"SYS_MODULE", "SYS_RAWIO"} for item in (raw or ())):
+            report("CONTAINER-HOST-KERNEL-CAPABILITY", "high", "The container explicitly adds a capability for kernel modules or raw hardware I/O.",
+                   "Remove SYS_MODULE and SYS_RAWIO and keep host device or module operations outside the workload.")
         if field == "SecurityOpt" and any(item.lower() in {
             "seccomp=unconfined", "seccomp:unconfined", "apparmor=unconfined", "apparmor:unconfined",
             "label=disable", "label:disable",
@@ -116,6 +150,8 @@ def _review(container, index):
             platform == "windows" and user.lower() == "containeradministrator"):
         report("CONTAINER-ADMINISTRATIVE-USER", "medium", "The configured container user is administrative.",
                "Use an explicitly non-administrative user and verify mapped host permissions.")
+    if platform == "linux":
+        _linux_hardening(host, report)
 
     # Older saved snapshots may omit this entire section.
     if "NetworkSettings" in container and not _review_ports(container["NetworkSettings"], report):
@@ -135,6 +171,10 @@ def _review(container, index):
                 incomplete = True
                 continue
             normalized = source.replace("\\", "/").rstrip("/") or "/"
+            if platform == "linux" and mount.get("Propagation") in ("shared", "rshared"):
+                report("CONTAINER-BIDIRECTIONAL-MOUNT-PROPAGATION", "medium",
+                       "A bind mount selects propagation from the container back to the host.",
+                       "Use private or one-way propagation unless bidirectional sharing is required by a reviewed system workload.")
             if normalized.lower() in _SOCKETS or normalized.lower() in _MANAGEMENT_PARENTS:
                 report("CONTAINER-DAEMON-MOUNT", "high", "A bind mount can expose a conventional daemon endpoint.",
                        "Do not expose daemon sockets or their host directories to workload containers.")

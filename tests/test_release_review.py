@@ -18,6 +18,7 @@ from aidefender.scan_diff import comparison
 from aidefender.source import scan_source
 from aidefender.tool_rules import ToolRun
 
+from release_fixtures import check_pair
 from test_local_analyzers import _tar
 
 
@@ -44,6 +45,13 @@ app.get('/orders/:id', async (req, res) => {
 
 
 class ReleaseReviewTests(unittest.TestCase):
+    def test_credential_and_startup_code_in_built_artifacts(self):
+        check_pair(self, "ARTIFACT-NPM-REGISTRY-CREDENTIAL", "dist/.npmrc",
+                   "; build input\n//npm.example.test/:_authToken=synthetic-fixture-token\n",
+                   "//npm.example.test/:_authToken=${NPM_TOKEN}\n", line=2)
+        check_pair(self, "ARTIFACT-PYTHON-STARTUP-CODE", "dist/example.pth",
+                   "packages\nimport site\n", "packages\n# import site\n", line=2)
+
     def test_release_review_ordinary_cli_entrypoint(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

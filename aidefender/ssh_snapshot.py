@@ -30,6 +30,9 @@ _FIELDS = frozenset({
     "kexalgorithms", "ciphers", "macs", "hostkeyalgorithms", "pubkeyacceptedalgorithms",
 })
 _LOG_LEVELS = frozenset({"quiet", "fatal", "error", "info", "verbose", "debug", "debug1", "debug2", "debug3"})
+_REVIEW_OPTIONS = {
+    "allowagentforwarding", "forcecommand", "hostbasedauthentication", "ignorerhosts", "permitopen", "permittunnel",
+}
 _WINDOWS_INAPPLICABLE = frozenset({"permitrootlogin", "strictmodes", "permituserenvironment"})
 _KEY_ALIAS = {"pubkeyacceptedkeytypes": "pubkeyacceptedalgorithms",
               "challengeresponseauthentication": "kbdinteractiveauthentication"}
@@ -97,7 +100,7 @@ class _Review:
         elif platform == "unix":
             selected = _FIELDS | {"kbdinteractiveauthentication"}
         # Older manual snapshots may omit LogLevel. Check X11 only where applicable.
-        optional = {"loglevel"}
+        optional = {"loglevel", *_REVIEW_OPTIONS}
         if platform != "windows":
             optional.update({"x11forwarding", "x11uselocalhost"})
         self.fields = _read_fields(text, selected | optional)
@@ -227,6 +230,36 @@ def _algorithms(review: _Review) -> None:
                        "Prefer currently supported default algorithms and scope any necessary compatibility exception.")
 
 
+def _optional_controls(review: _Review) -> None:
+    if "hostbasedauthentication" in review.fields and review.option("hostbasedauthentication", _BOOL) == "yes":
+        methods = _authentication_methods(review)
+        if ("any",) in methods or ("hostbased",) in methods:
+            review.add("hostbasedauthentication", "SSH-SNAPSHOT-HOSTBASED-ONLY", "medium",
+                       "The server allows host-based authentication as the sole SSH method.",
+                       "Disable host-based authentication unless trusted hosts and users are intentionally restricted and audited.")
+        if review.platform != "windows" and any(set(group) & {"hostbased", "any"} for group in methods) and (
+                "ignorerhosts" in review.fields and review.option("ignorerhosts", {"yes", "no", "shosts-only"}) == "no"):
+            review.add("ignorerhosts", "SSH-SNAPSHOT-USER-RHOSTS-TRUST", "medium",
+                       "This context consults user-managed .rhosts and .shosts files for host-based authentication.",
+                       "Set IgnoreRhosts yes or disable host-based authentication unless per-user trust is required and reviewed.")
+    if review.text("disableforwarding").lower() == "no":
+        if "allowagentforwarding" in review.fields and review.option("allowagentforwarding", _BOOL) == "yes":
+            review.add("allowagentforwarding", "SSH-SNAPSHOT-AGENT-FORWARDING", "low",
+                       "This context allows clients to forward SSH agents to the server.",
+                       "Disable agent forwarding where unnecessary; use a jump host without exposing the client agent where possible.")
+        if "permittunnel" in review.fields and review.option(
+                "permittunnel", {"yes", "no", "point-to-point", "ethernet"}) in {"yes", "point-to-point", "ethernet"}:
+            review.add("permittunnel", "SSH-SNAPSHOT-TUNNEL-ALLOWED", "low",
+                       "This context permits SSH tunnel interfaces if local permissions permit them.",
+                       "Disable PermitTunnel unless approved tunnels are required and network routes are reviewed.")
+        if (re.fullmatch(r"internal-sftp(?:[ \t]+.*)?", review.text("forcecommand"))
+                and review.text("allowtcpforwarding").lower() in {"yes", "all", "local"}
+                and review.text("permitopen").lower() in {"any", "*:*"}):
+            review.add("permitopen", "SSH-SNAPSHOT-SFTP-TCP-FORWARDING", "medium",
+                       "This SFTP-restricted context permits forwarding to unrestricted TCP destinations.",
+                       "Disable forwarding for file-transfer-only accounts or explicitly restrict allowed destinations.")
+
+
 def check_ssh_snapshot(text: str, *, platform: str | None = None) -> list[Finding]:
     """Report selected settings using fixed messages and snapshot line numbers."""
     review = _Review(text, platform)
@@ -234,6 +267,7 @@ def check_ssh_snapshot(text: str, *, platform: str | None = None) -> list[Findin
     _session_controls(review)
     _forwarding(review)
     _algorithms(review)
+    _optional_controls(review)
     if "loglevel" in review.fields and review.option("loglevel", _LOG_LEVELS) == "quiet":
         review.add("loglevel", "SSH-SNAPSHOT-AUTH-LOGGING-OFF", "medium",
                    "This effective OpenSSH configuration sets LogLevel QUIET, suppressing routine authentication messages.",

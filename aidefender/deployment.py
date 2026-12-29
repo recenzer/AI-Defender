@@ -23,6 +23,7 @@ from .tool_rules import ToolRun
 BUILD_FOLDERS = {"build", "dist", "out"}
 _ARCHIVES = (".zip", ".whl", ".war", ".ear", ".tar", ".tar.gz", ".tgz")
 _DUMPS = re.compile(r"(?:db|database|dump|backup|pg_dump|mysql)(?:[._-].*)?\.sql(?:\.gz)?\Z")
+_NPM_AUTH = re.compile(r"(?:/{2}[^\s=]+:)?(?:_authToken|_auth|_password)\s*=\s*(.+)")
 _MAX_CONTENT = 2 * 1024**2
 _MAX_ARCHIVE = 512 * 1024**2
 _MAX_FILES = 4000
@@ -80,6 +81,22 @@ def _inspect(display, name, size, read):
         return Finding("ARTIFACT-PRIVATE-DATA", "medium", display, 1,
                        "The artifact contains Git history, a backup or a probable database dump.",
                        "Build the release from an explicit list of permitted files.")
+    if filename == ".npmrc" or filename.endswith(".pth"):
+        text = read(min(size, _MAX_CONTENT)).decode("utf-8-sig")
+        for line, content in enumerate(text.splitlines(), 1):
+            if filename.endswith(".pth") and content.startswith(("import ", "import\t")):
+                return Finding("ARTIFACT-PYTHON-STARTUP-CODE", "medium", display, line,
+                               "A packaged Python path file contains a statement that runs during site initialization.",
+                               "Review the startup statement and replace it with a plain path entry where possible.")
+            if filename == ".npmrc" and (match := _NPM_AUTH.fullmatch(content.strip())):
+                value = match[1].strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                    value = value[1:-1]
+                if re.fullmatch(r"[A-Za-z0-9._+/=-]{8,}", value):
+                    return Finding("ARTIFACT-NPM-REGISTRY-CREDENTIAL", "high", display, line,
+                                   "A packaged npm configuration contains a literal registry credential candidate.",
+                                   "Exclude the credential from the build and inject it only when needed. Rotate it if distributed.")
+        return None
     source_map = filename.endswith((".js.map", ".mjs.map", ".css.map"))
     if source_map or filename.endswith((".js", ".mjs", ".cjs", ".html", ".json", ".txt", ".pem", ".key", ".yaml", ".yml")):
         # Keep a bounded prefix. For large minified bundles this is partial coverage.
