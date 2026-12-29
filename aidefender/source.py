@@ -15,6 +15,9 @@ from .html_review import scan_html
 from .web_config import django_web_findings
 from .route_review import express_route_review, python_route_review
 from .python_sql import scan_sql_scope, sql_constructor
+from .python_source_checks import (
+    CONSTRUCTORS as _SECURITY_CONSTRUCTORS, check_python_assignment, check_python_call,
+)
 
 
 _REQUEST_METHODS = frozenset({
@@ -30,12 +33,13 @@ _DESERIALIZERS = frozenset({
 })
 _BUILTINS = {"eval": "builtins.eval", "exec": "builtins.exec"}
 _CLIENT_CONSTRUCTORS = {
+    **_SECURITY_CONSTRUCTORS,
     "flask.Flask": "@flask", "flask.app.Flask": "@flask",
     "fastapi.FastAPI": "@asgi", "fastapi.applications.FastAPI": "@asgi",
     "starlette.applications.Starlette": "@asgi",
     "httpx.AsyncClient": "@httpx", "httpx.Client": "@httpx",
     "requests.Session": "@requests", "requests.sessions.Session": "@requests",
-    "ssl.SSLContext": "@ssl",
+    "ssl.SSLContext": "@ssl", "ssl.create_default_context": "@ssl",
 }
 
 _TLS_MESSAGE = "This code explicitly disables or bypasses TLS verification."
@@ -81,6 +85,15 @@ class _Bindings(ast.NodeVisitor):
             self.assignments.append((node.target.id, node.value))
         self.generic_visit(node)
 
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        self.assignments.extend(
+            (item.optional_vars.id, item.context_expr) for item in node.items
+            if isinstance(item.optional_vars, ast.Name)
+        )
+        self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self.writes[node.name] += 1
 
@@ -125,6 +138,8 @@ def _origin(node: ast.AST | None, names: dict[str, str]) -> str | None:
         root = _origin(node.value, names)
         if root:
             return f"{root}.{node.attr}"
+    if isinstance(node, ast.Call):
+        return _CLIENT_CONSTRUCTORS.get(_origin(node.func, names))
     return None
 
 
@@ -154,6 +169,7 @@ class _PythonScanner(ast.NodeVisitor):
         self.path = path
         self.findings: list[Finding] = []
         self.names = dict(_BUILTINS)
+        self.class_parent = None
         self.sql_names = {"str": "builtins.str"}
         self.sql_class_parent = None
 
@@ -174,10 +190,12 @@ class _PythonScanner(ast.NodeVisitor):
             params = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
             params.extend(arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None)
             bindings.writes.update(arg.arg for arg in params)
-        inherited = self.names
-        inherited_sql, class_parent = self.sql_names, self.sql_class_parent
-        sql_parent = inherited_sql if class_parent is None else class_parent
-        self.names = _visible_names(inherited, bindings)
+        inherited, class_parent = self.names, self.class_parent
+        parent = inherited if class_parent is None else class_parent
+        inherited_sql, sql_class_parent = self.sql_names, self.sql_class_parent
+        sql_parent = inherited_sql if sql_class_parent is None else sql_class_parent
+        self.names = _visible_names(parent, bindings)
+        self.class_parent = parent if is_class else None
         self.sql_names = _visible_names(sql_parent, bindings)
         self.sql_class_parent = sql_parent if is_class else None
         sql_context = {name: origin for name, origin in self.sql_names.items() if name not in bindings.imports}
@@ -201,7 +219,8 @@ class _PythonScanner(ast.NodeVisitor):
                     self.visit(item)
         finally:
             self.names = inherited
-            self.sql_names, self.sql_class_parent = inherited_sql, class_parent
+            self.class_parent = class_parent
+            self.sql_names, self.sql_class_parent = inherited_sql, sql_class_parent
 
     def visit_Module(self, node: ast.Module) -> None:
         self._visit_scope(node.body)
@@ -223,11 +242,18 @@ class _PythonScanner(ast.NodeVisitor):
         self._visit_scope([node.body], node.args)
 
     def _visit_comprehension(self, node) -> None:
-        inherited = self.names
-        self.names = dict(inherited)
+        inherited, class_parent = self.names, self.class_parent
+        self.names = dict(inherited if class_parent is None else class_parent)
+        self.class_parent = None
         try:
-            for generator in node.generators:
-                self.visit(generator.iter)
+            for index, generator in enumerate(node.generators):
+                if index == 0:
+                    names = self.names
+                    self.names, self.class_parent = inherited, class_parent
+                    self.visit(generator.iter)
+                    self.names, self.class_parent = names, None
+                else:
+                    self.visit(generator.iter)
                 for target in ast.walk(generator.target):
                     if isinstance(target, ast.Name):
                         self.names.pop(target.id, None)
@@ -239,7 +265,7 @@ class _PythonScanner(ast.NodeVisitor):
             else:
                 self.visit(node.elt)
         finally:
-            self.names = inherited
+            self.names, self.class_parent = inherited, class_parent
 
     visit_ListComp = _visit_comprehension
     visit_DictComp = _visit_comprehension
@@ -268,6 +294,7 @@ class _PythonScanner(ast.NodeVisitor):
         if function:
             self._check_explicit_settings(node, function, argument)
             check_framework_call(self._add, self._framework_origin, node, function)
+            check_python_call(self._add, self._framework_origin, node, function)
         self.generic_visit(node)
 
     def _check_explicit_settings(self, node: ast.Call, function: str, argument: ast.AST | None) -> None:
@@ -308,17 +335,24 @@ class _PythonScanner(ast.NodeVisitor):
             for target in node.targets:
                 check_flask_assignment(self._add, self._framework_origin, target, node.value)
         for target in node.targets:
-            name = _origin(target, self.names)
-            if ((name == "@ssl.verify_mode" and _origin(node.value, self.names) == "ssl.CERT_NONE")
-                or (name == "@ssl.check_hostname" and _literal_is(node.value, False))
-                or (name == "@requests.verify" and _literal_is(node.value, False))):
+            check_python_assignment(self._add, self._framework_origin, target, node.value)
+        for target in node.targets:
+            if self._tls_assignment(target, node.value):
                 self._add(node, "SRC.TLS.VERIFICATION_DISABLED", "high", _TLS_MESSAGE, _TLS_REMEDIATION)
                 break
         self.generic_visit(node)
 
+    def _tls_assignment(self, target: ast.expr, value: ast.expr) -> bool:
+        name = _origin(target, self.names)
+        return ((name == "@ssl.verify_mode" and _origin(value, self.names) == "ssl.CERT_NONE")
+                or (name in {"@ssl.check_hostname", "@requests.verify"} and _literal_is(value, False)))
+
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
             check_flask_assignment(self._add, self._framework_origin, node.target, node.value)
+            check_python_assignment(self._add, self._framework_origin, node.target, node.value)
+            if self._tls_assignment(node.target, node.value):
+                self._add(node, "SRC.TLS.VERIFICATION_DISABLED", "high", _TLS_MESSAGE, _TLS_REMEDIATION)
         self.generic_visit(node)
 
 
@@ -746,6 +780,41 @@ def _node_literal_object(values: list[str], field: tuple[int, int] | None) -> di
     return result[0] if result and result[1] == field[1] - 1 else {}
 
 
+def _node_scalar(values, field):
+    if field and field[1] - field[0] == 3:
+        return values[field[0] + 2]
+    return None
+
+
+def _node_string(token):
+    if token and token[0] in {"'", '"'} and token[0] == token[-1] and "\\" not in token:
+        return token[1:-1]
+    return ""
+
+
+def _node_array(values, field):
+    if not field:
+        return
+    start, stop = field[0] + 2, field[1] - 1
+    if values[start:start + 1] != ["["] or values[stop:stop + 1] != ["]"]:
+        return
+    start += 1
+    depth = 0
+    for index in range(start, stop + 1):
+        token = values[index]
+        if not depth and token in {",", "]"}:
+            if start < index:
+                yield start, index
+            start = index + 1
+        depth += (token in {"{", "(", "["}) - (token in {"}", ")", "]"})
+
+
+def _source_map_finding(path, tokens, field, setting):
+    return Finding("SRC.WEB.PUBLIC_SOURCE_MAPS", "low", path, tokens[field[0]][1],
+                   f"{setting} enables source maps for production client bundles.",
+                   "Disable public source maps or store them privately for error symbolication.")
+
+
 def _vite_findings(path: str, name: str, tokens: list[tuple[str, int]], values: list[str]) -> list[Finding]:
     fields = _node_export_fields(name, tokens, values, vite_wrapper=True)
     server = _node_literal_object(values, fields.get("server"))
@@ -766,26 +835,111 @@ def _vite_findings(path: str, name: str, tokens: list[tuple[str, int]], values: 
         report_literal(options.get("cors"), ["true"], "SRC.VITE.CORS_ALL_ORIGINS",
                        f"Vite {section}.cors allows CORS requests from any origin.",
                        f"Use a restrictive default CORS policy or set {section}.cors to list trusted origins.")
+        cors = _node_literal_object(values, options.get("cors"))
+        origin = cors.get("origin")
+        if _node_string(_node_scalar(values, origin)) == "*":
+            findings.append(Finding(
+                "SRC.VITE.CORS_ALL_ORIGINS", "high", path, tokens[origin[0]][1],
+                f"Vite {section}.cors.origin allows requests from any origin.",
+                f"Use a restrictive default CORS policy or set {section}.cors to list trusted origins.",
+            ))
+        proxies = _node_literal_object(values, options.get("proxy"))
+        for field in proxies.values():
+            proxy = _node_literal_object(values, field)
+            rewrite = proxy.get("rewriteWsOrigin")
+            if _node_scalar(values, rewrite) == "true" and _node_scalar(values, proxy.get("ws")) == "true":
+                findings.append(Finding(
+                    "SRC.VITE.PROXY_WS_ORIGIN_REWRITTEN", "medium", path, tokens[rewrite[0]][1],
+                    "A Vite WebSocket proxy rewrites Origin before forwarding the handshake.",
+                    "Preserve the caller's Origin and enforce an allowlist on the upstream WebSocket server.",
+                ))
+            secure = proxy.get("secure")
+            target = _node_string(_node_scalar(values, proxy.get("target")))
+            if _node_scalar(values, secure) == "false" and target.startswith(("https://", "wss://")):
+                findings.append(Finding("SRC.TLS.VERIFICATION_DISABLED", "high", path, tokens[secure[0]][1],
+                                        _TLS_MESSAGE, _TLS_REMEDIATION))
     report_literal(fs.get("strict"), ["false"], "SRC.VITE.FS_STRICT_DISABLED",
                    "Vite config disables file-serving allowlist enforcement.",
                    "Enable server.fs.strict and limit server.fs.allow to directories the dev server needs.")
     report_literal(fs.get("deny"), ["[", "]"], "SRC.VITE.FS_DENY_EMPTY",
                    "Vite server.fs.deny replaces the built-in sensitive-file blocklist with an empty list.",
                    "Remove server.fs.deny to use the built-in list, or include its patterns in a custom list.")
+    if _node_scalar(values, fs.get("strict")) != "false":
+        for start, end in _node_array(values, fs.get("allow")):
+            token = values[start] if end == start + 1 else ""
+            directory = _node_string(token)
+            windows_root = token[:1] in {"'", '"'} and re.fullmatch(r"[A-Za-z]:(?:/|\\\\)", token[1:-1])
+            if directory == "/" or windows_root:
+                findings.append(Finding(
+                    "SRC.VITE.FS_ROOT_ALLOWED", "high", path, tokens[start][1],
+                    "Vite permits file serving from a filesystem root.",
+                    "Allow only project or workspace directories needed by the development server.",
+                ))
+                break
+    build = _node_literal_object(values, fields.get("build"))
+    sourcemap = build.get("sourcemap")
+    mode = _node_scalar(values, sourcemap)
+    if mode == "true" or _node_string(mode) == "inline":
+        findings.append(_source_map_finding(path, tokens, sourcemap, "Vite build.sourcemap"))
     return findings
 
 
 def _next_findings(path: str, name: str, tokens: list[tuple[str, int]], values: list[str]) -> list[Finding]:
     fields = _node_export_fields(name, tokens, values)
     images = _node_literal_object(values, fields.get("images"))
+    findings = []
     local_ip = images.get("dangerouslyAllowLocalIP")
-    if local_ip and values[local_ip[0] + 2:local_ip[1]] == ["true"]:
-        return [Finding(
+    if _node_scalar(values, local_ip) == "true":
+        findings.append(Finding(
             "SRC.NEXT.IMAGE_LOCAL_IP_ENABLED", "high", path, tokens[local_ip[0]][1],
             "Next.js images.dangerouslyAllowLocalIP permits the built-in image optimizer to fetch from local IP addresses.",
             "Remove images.dangerouslyAllowLocalIP or set it to false. Restrict allowed image sources with remotePatterns.",
-        )]
-    return []
+        ))
+    sourcemap = fields.get("productionBrowserSourceMaps")
+    if _node_scalar(values, sourcemap) == "true":
+        findings.append(_source_map_finding(path, tokens, sourcemap, "Next.js productionBrowserSourceMaps"))
+    experimental = _node_literal_object(values, fields.get("experimental"))
+    actions = _node_literal_object(values, experimental.get("serverActions"))
+    for start, end in _node_array(values, actions.get("allowedOrigins")):
+        origin = _node_string(values[start]) if end == start + 1 else ""
+        if origin.startswith(("*.", "**.")):
+            findings.append(Finding(
+                "SRC.NEXT.SERVER_ACTION_SUBDOMAIN_ORIGINS", "low", path, tokens[start][1],
+                "Next.js server actions include wildcard subdomains in their trusted origin exceptions.",
+                "List only the proxy hosts that need cross-origin access to server actions.",
+            ))
+            break
+    loader = _node_scalar(values, images.get("loader"))
+    if _node_scalar(values, images.get("unoptimized")) == "true" or (
+        loader is not None and _node_string(loader) not in {"", "default"}
+    ):
+        return findings
+    svg = images.get("dangerouslyAllowSVG")
+    disposition = _node_string(_node_scalar(values, images.get("contentDispositionType")))
+    if _node_scalar(values, svg) == "true" and disposition == "inline":
+        findings.append(Finding(
+            "SRC.NEXT.IMAGE_SVG_INLINE", "medium", path, tokens[svg[0]][1],
+            "Next.js serves optimized SVG responses inline under the application origin.",
+            "Disable SVG pass-through or require attachment disposition and apply a restrictive image CSP.",
+        ))
+    for start, end in _node_array(values, images.get("remotePatterns")):
+        item = _node_object_fields(values, start)
+        if not item or item[1] != end - 1:
+            continue
+        remote = item[0]
+        if _node_string(_node_scalar(values, remote.get("hostname"))) == "**":
+            findings.append(Finding(
+                "SRC.NEXT.IMAGE_ALL_REMOTE_HOSTS", "medium", path, tokens[start][1],
+                "A Next.js image remote pattern accepts any hostname.",
+                "Specify the expected image providers and use a narrow path and query filter.",
+            ))
+        if _node_string(_node_scalar(values, remote.get("protocol"))) == "http":
+            findings.append(Finding(
+                "SRC.NEXT.IMAGE_REMOTE_CLEARTEXT", "medium", path, tokens[start][1],
+                "A Next.js image remote pattern explicitly permits unencrypted image fetches.",
+                "Use an HTTPS image origin and allow only the expected host and path.",
+            ))
+    return findings
 
 
 def _node_tls_option(values: list[str], start: int) -> int | None:
@@ -847,6 +1001,20 @@ def _node_session_findings(path: str, tokens: list[tuple[str, int]], values: lis
         if option and values[option[0] + 2:option[1]] == ["false"]:
             findings.append(Finding(rule, severity, path, tokens[option[0]][1],
                                     f"Express-session {description}.", remediation))
+    same_site = options[0].get("sameSite")
+    if _node_string(_node_scalar(values, same_site)).casefold() == "none":
+        findings.append(Finding(
+            "SRC.JS.SESSION_COOKIE_CROSS_SITE", "medium", path, tokens[same_site[0]][1],
+            "Express-session requests cross-site delivery for its session cookie.",
+            "Use Lax or Strict when cross-site sessions are unnecessary.",
+        ))
+    domain = options[0].get("domain")
+    if _node_string(_node_scalar(values, domain)).strip(". "):
+        findings.append(Finding(
+            "SRC.JS.SESSION_COOKIE_DOMAIN_SCOPE", "low", path, tokens[domain[0]][1],
+            "Express-session sets an explicit cookie domain that includes its subdomains.",
+            "Use a host-only session cookie unless the subdomains are trusted.",
+        ))
     return findings
 
 

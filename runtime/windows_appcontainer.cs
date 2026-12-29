@@ -27,6 +27,12 @@ internal static class WindowsAppContainer
     private const uint WaitTimeout = 258;
     private const uint TimeoutExitCode = 124;
 
+    // Only fixed launcher diagnostics may be written to stderr.
+    private sealed class LauncherGuardException : Exception
+    {
+        public LauncherGuardException(string message) : base(message) { }
+    }
+
     private static int Main(string[] args)
     {
         bool protocol = false;
@@ -59,7 +65,7 @@ internal static class WindowsAppContainer
                 if (i > program) command.Append(' ');
                 AppendQuoted(command, args[i]);
             }
-            if (command.Length > 32766) throw new InvalidOperationException("Command line too long.");
+            if (command.Length > 32766) throw new LauncherGuardException("Command line too long.");
 
             RequireService("BFE");
             RequireService("MpsSvc");
@@ -81,6 +87,10 @@ internal static class WindowsAppContainer
             Console.Error.WriteLine("AppContainer operation failed at {0} (Windows error {1}).",
                 error.Message, error.NativeErrorCode);
         }
+        catch (LauncherGuardException error)
+        {
+            Console.Error.WriteLine("AppContainer launch rejected: {0}", error.Message);
+        }
         catch (Exception error)
         {
             Console.Error.WriteLine("AppContainer operation failed ({0}).", error.GetType().Name);
@@ -95,14 +105,14 @@ internal static class WindowsAppContainer
             path.IndexOf(':', 2) >= 0 || !String.Equals(path, Path.GetFullPath(path), StringComparison.Ordinal) ||
             !String.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) ||
             new DriveInfo(Path.GetPathRoot(path)).DriveType != DriveType.Fixed)
-            throw new InvalidOperationException("Expected a canonical local executable path.");
+            throw new LauncherGuardException("Expected a canonical local executable path.");
 
         if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
-            throw new InvalidOperationException("Expected a file.");
+            throw new LauncherGuardException("Expected a file.");
         for (string part = path; part != null; part = Path.GetDirectoryName(part))
         {
             if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidOperationException("Executable path contains a reparse point.");
+                throw new LauncherGuardException("Executable path contains a reparse point.");
         }
         return path;
     }
@@ -129,7 +139,7 @@ internal static class WindowsAppContainer
     {
         using (var service = new ServiceController(name))
             if (service.Status != ServiceControllerStatus.Running)
-                throw new InvalidOperationException("Network isolation service is unavailable.");
+                throw new LauncherGuardException("Network isolation service is unavailable.");
     }
 
     private static void RequireFirewallProfiles()
@@ -143,7 +153,7 @@ internal static class WindowsAppContainer
             {
                 object enabled = type.InvokeMember("FirewallEnabled", BindingFlags.GetProperty, null, policy,
                     new object[] { profile });
-                if (!(bool)enabled) throw new InvalidOperationException("A Windows Firewall profile is disabled.");
+                if (!(bool)enabled) throw new LauncherGuardException("A Windows Firewall profile is disabled.");
             }
         }
         finally { Marshal.ReleaseComObject(policy); }
@@ -191,7 +201,7 @@ internal static class WindowsAppContainer
             {
                 IntPtr sid = Marshal.ReadIntPtr(entries, i * entrySize);
                 if (sid != IntPtr.Zero && EqualSid(sid, expectedSid))
-                    throw new InvalidOperationException("AppContainer has a loopback exemption.");
+                    throw new LauncherGuardException("AppContainer has a loopback exemption.");
             }
         }
         finally
@@ -227,9 +237,9 @@ internal static class WindowsAppContainer
                 VerifyToken(process.Process, sid, lpac);
                 bool inJob;
                 Require(IsProcessInJob(process.Process, job, out inJob), "IsProcessInJob");
-                if (!inJob) throw new InvalidOperationException("Missing process job.");
+                if (!inJob) throw new LauncherGuardException("Missing process job.");
                 if (RemainingMilliseconds(deadline) == 0) return false;
-                if (ResumeThread(process.Thread) != 1) throw new InvalidOperationException("Unable to resume process.");
+                if (ResumeThread(process.Thread) != 1) throw new LauncherGuardException("Unable to resume process.");
 
                 uint remaining = RemainingMilliseconds(deadline);
                 if (remaining == 0) return false;
@@ -330,7 +340,7 @@ internal static class WindowsAppContainer
         IntPtr input = GetStdHandle(-10);
         IntPtr output = GetStdHandle(-11);
         if (input == output || !IsClientBytePipe(input) || !IsClientBytePipe(output))
-            throw new InvalidOperationException("Protocol requires distinct client byte pipes.");
+            throw new LauncherGuardException("Protocol requires distinct client byte pipes.");
 
         startup.Input = DuplicateForChild(input, ReadPipe);
         Marshal.WriteIntPtr(handles, 0, startup.Input);
@@ -390,14 +400,16 @@ internal static class WindowsAppContainer
         Require(OpenProcessToken(process, rights, out token), "OpenProcessToken");
         try
         {
-            if (!CheckToken(token, TokenIsAppContainer, value => Marshal.ReadInt32(value) != 0) ||
-                !CheckToken(token, TokenCapabilities, value => Marshal.ReadInt32(value) == 0) ||
-                !CheckToken(token, TokenAppContainerSid, value => {
+            if (!CheckToken(token, TokenIsAppContainer, value => Marshal.ReadInt32(value) != 0))
+                throw new LauncherGuardException("Process token is not an AppContainer token.");
+            if (!CheckToken(token, TokenCapabilities, value => Marshal.ReadInt32(value) == 0))
+                throw new LauncherGuardException("AppContainer token has capabilities or could not be verified.");
+            if (!CheckToken(token, TokenAppContainerSid, value => {
                     IntPtr actual = Marshal.ReadIntPtr(value);
                     return actual != IntPtr.Zero && EqualSid(actual, sid);
-                })) throw new InvalidOperationException("Process did not receive the restricted token.");
+                })) throw new LauncherGuardException("AppContainer token does not match the created profile.");
             if (lpac && !CheckLpac(token, sid))
-                throw new InvalidOperationException("Process did not receive a least-privileged AppContainer token.");
+                throw new LauncherGuardException("Process did not receive a least-privileged AppContainer token.");
         }
         finally { CloseHandle(token); }
     }

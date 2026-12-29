@@ -153,6 +153,10 @@ def check_ufw_snapshot(text: str) -> list[Finding]:
                 if value == "inactive":
                     findings.append(_finding("UFW-INACTIVE", "medium", line,
                         "UFW reports that it is inactive.", "Confirm which firewall enforces the host's network policy."))
+            elif key == "Logging" and status == "active" and value == "off":
+                findings.append(_finding("UFW-LOGGING-OFF", "low", line,
+                    "UFW packet logging is disabled while UFW is active.",
+                    "Enable appropriate logging or verify that dropped traffic is observable through another approved source."))
             elif key == "Default":
                 has_default = _DEFAULT.fullmatch(value) is not None
                 if not has_default:
@@ -161,6 +165,10 @@ def check_ufw_snapshot(text: str) -> list[Finding]:
                     findings.append(_finding("UFW-DEFAULT-INBOUND-ALLOW", "high", line,
                         "UFW's default incoming policy allows traffic.",
                         "Use a restrictive incoming default and explicitly allow required traffic."))
+                if status == "active" and has_default and value.endswith(", allow (routed)"):
+                    findings.append(_finding("UFW-DEFAULT-ROUTED-ALLOW", "medium", line,
+                        "UFW's default routed policy allows forwarding when forwarding is enabled.",
+                        "Use a restrictive routed default and add explicit forwarding rules for required traffic."))
             continue
 
         if _HEADING.fullmatch(row):

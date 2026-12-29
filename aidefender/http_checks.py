@@ -251,32 +251,43 @@ def _denies_all_framing(headers, explicit_frames, frame_values):
 
 
 def _cookies(scheme: str, headers: _Headers, names: set[str]) -> list[Finding]:
-    if not names:
-        return []
     findings = []
     session_issued = False
     protected_scopes = set()
     cross_site_session = False
     for line, field in headers.get("set-cookie", []):
         if _COOKIE_FOLD.search(field):
-            findings.append(_finding("HTTP-COOKIE-FOLDED", "medium", line, "A Set-Cookie field appears to combine multiple cookies.",
-                                     "Capture and send each Set-Cookie field separately; it is not a comma-separated list."))
+            if names:
+                findings.append(_finding("HTTP-COOKIE-FOLDED", "medium", line, "A Set-Cookie field appears to combine multiple cookies.",
+                                         "Capture and send each Set-Cookie field separately; it is not a comma-separated list."))
             continue
         first, *attributes = field.split(";")
         name, separator, cookie_value = first.partition("=")
-        if not separator or name.strip(" \t") not in names:
+        name = name.strip(" \t")
+        if not separator or not _TOKEN.fullmatch(name):
             continue
         flags = {}
         for attribute in attributes:
             attr_name, _, value = attribute.partition("=")
             flags[attr_name.strip(" \t").lower()] = value.strip(" \t")
-        # Without a URL, compare only explicit, identical paths and identical domain attributes.
+        prefix = name.lower().startswith(("__host-", "__secure-"))
         path = flags.get("path", "")
-        scope = ((name.strip(" \t"), flags.get("domain", "").lower().lstrip("."), path, "partitioned" in flags)
+        # Empty Domain is ignored by browsers. A non-absolute Path falls back
+        # to a request-derived path, which this header-only capture cannot tell.
+        host_scope_invalid = name.lower().startswith("__host-") and (
+            bool(flags.get("domain")) or "path" not in flags or (path.startswith("/") and path != "/"))
+        if scheme == "https" and prefix and ("secure" not in flags or host_scope_invalid):
+            findings.append(_finding("HTTP-COOKIE-PREFIX-ATTRIBUTES", "medium", line,
+                                     "A security-prefixed cookie has attributes inconsistent with its prefix.",
+                                     "Include Secure and, for __Host- cookies, set Path=/ and omit Domain."))
+        if name not in names:
+            continue
+        # Without a URL, compare only explicit, identical paths and identical domain attributes.
+        scope = ((name, flags.get("domain", "").lower().lstrip("."), path, "partitioned" in flags)
                  if path.startswith("/") else None)
         has_value = cookie_value.strip() not in ("", '""')
         age = flags.get("max-age", "")
-        if age and (age == "0" or re.fullmatch(r"-[1-9][0-9]*", age)):
+        if re.fullmatch(r"0+|-[0-9]+", age):
             protected_scopes.discard(scope)
             continue
         session_issued = True

@@ -2,7 +2,7 @@
 
 Локальный сканер безопасности проекта, сайта и сервера. Ищет секреты в файлах, рискованные настройки приложений и избыточные права ИИ-агентов. В отчёте указаны уровень риска, место и способ исправления.
 
-В версии 1.3.0 добавлено 100 веб-проверок для HTML, Django, CSP и других HTTP-заголовков. Всего в [каталоге](COVERAGE.md#веб-проверки) 329 правил.
+В версии 1.4.0 действует 500 правил. Из них 263 проверяют проект, 218 — инфраструктуру, 19 — целостность пакетов. [Матрица покрытия](COVERAGE.md)
 
 ## Запуск через агента
 
@@ -45,8 +45,8 @@ $cli = Join-Path $env:LOCALAPPDATA 'Programs\AI-Defender\aidefender-cli.exe'
 **Linux AppImage.** Для прямого запуска без настройки PATH выполни из папки с загруженным файлом:
 
 ```sh
-chmod +x AI-Defender-1.3.0-linux-x86_64.AppImage
-./AI-Defender-1.3.0-linux-x86_64.AppImage --cli scan "$HOME/projects/my-app" --strict
+chmod +x AI-Defender-1.4.0-linux-x86_64.AppImage
+./AI-Defender-1.4.0-linux-x86_64.AppImage --cli scan "$HOME/projects/my-app" --strict
 ```
 
 Без FUSE поставь `--appimage-extract-and-run` перед `--cli`. В подставляемых путях укажи свою папку проекта.

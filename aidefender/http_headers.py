@@ -1,6 +1,7 @@
 """Passive checks for explicit HTTP response settings. Never echo captured data."""
 
 import re
+from urllib.parse import urlsplit
 
 from .model import Finding
 
@@ -45,6 +46,31 @@ _RULES = {
     "HTTP-CORS-INSECURE-ORIGIN": (
         "This HTTPS response allows credentialed CORS from an HTTP origin.", "Allow only trusted HTTPS origins.",
         "Ответ HTTPS разрешает CORS с учётными данными для HTTP-источника.", "Оставь только доверенные HTTPS-источники."),
+    "HTTP-CORS-ORIGIN-NOT-SERIALIZED": (
+        "Access-Control-Allow-Origin has a path, query, fragment, credentials or missing host.",
+        "Send a serialized origin such as https://app.example without a trailing slash.",
+        "В Access-Control-Allow-Origin указан URL вместо origin.",
+        "Укажи только схему, хост и нестандартный порт, без завершающего слеша."),
+    "HTTP-CLEAR-SITE-DATA-UNQUOTED": (
+        "Clear-Site-Data uses an unquoted data type that browsers may ignore.",
+        "Place double quotes around each data type and verify the browser clears it.",
+        "Тип данных в Clear-Site-Data указан без двойных кавычек.",
+        "Возьми каждый тип в двойные кавычки и проверь очистку в браузере."),
+    "HTTP-LENGTH-CONFLICT": (
+        "The response supplies conflicting Content-Length values.",
+        "Have one framing layer compute and emit a consistent length.",
+        "Ответ передаёт разные значения Content-Length.",
+        "Проверь, что длину сообщения определяет один компонент цепочки."),
+    "HTTP-TRANSFER-WITH-LENGTH": (
+        "This response combines chunked transfer coding and Content-Length.",
+        "Remove Content-Length when transfer coding defines the message framing.",
+        "В ответе одновременно указаны chunked и Content-Length.",
+        "При chunked убери Content-Length и проверь конфигурацию прокси."),
+    "HTTP-HTTPS-REDIRECT-TO-HTTP": (
+        "An HTTPS redirect response points to an explicit HTTP URL.",
+        "Use an HTTPS or relative destination when the redirected request must stay secure.",
+        "HTTPS-ответ перенаправляет на адрес HTTP.",
+        "Используй HTTPS или относительный адрес, если запрос должен остаться защищённым."),
     "HTTP-CACHE-NO-STORE-ARGUMENT": (
         "Cache-Control attaches an argument to no-store.", "Use no-store without a value.",
         "Директива no-store содержит лишний аргумент.", "Задай Cache-Control с no-store без значения."),
@@ -139,6 +165,19 @@ def check_headers(scheme: str, status: int, headers: dict[str, list[tuple[int, s
         flag("HTTP-CORS-MULTIPLE-ORIGINS", origins[1][0])
     elif origins and ("," in origins[0][1] or len(origins[0][1].split()) > 1):
         flag("HTTP-CORS-MULTIPLE-ORIGINS", origins[0][0])
+    elif origins:
+        line, origin = origins[0]
+        if origin.lower().startswith(("http://", "https://")):
+            try:
+                parsed = urlsplit(origin)
+                malformed = not parsed.hostname or parsed.username is not None or bool(parsed.path) or any(
+                    char in origin for char in "?#\\")
+                # Accessing port also rejects malformed port numbers.
+                _ = parsed.port
+            except ValueError:
+                malformed = True
+            if malformed:
+                flag("HTTP-CORS-ORIGIN-NOT-SERIALIZED", line)
     if credentials and (len(credentials) > 1 or credentials[0][1] != "true"):
         flag("HTTP-CORS-CREDENTIALS-INVALID", credentials[-1][0])
     elif credentials:
@@ -194,6 +233,22 @@ def check_headers(scheme: str, status: int, headers: dict[str, list[tuple[int, s
     for line, value in tokens("timing-allow-origin"):
         if value == "*":
             flag("HTTP-TIMING-PUBLIC", line)
+    for line, value in tokens("clear-site-data"):
+        if value in {"cache", "cookies", "storage", "executionContexts", "prefetchCache", "prerenderCache", "*"}:
+            flag("HTTP-CLEAR-SITE-DATA-UNQUOTED", line)
+    lengths = set()
+    for line, value in tokens("content-length"):
+        if re.fullmatch(r"[0-9]+", value):
+            lengths.add(value.lstrip("0") or "0")
+            if len(lengths) > 1:
+                flag("HTTP-LENGTH-CONFLICT", line)
+    for line, value in tokens("transfer-encoding"):
+        if value.lower() == "chunked" and "content-length" in headers:
+            flag("HTTP-TRANSFER-WITH-LENGTH", line)
+    if scheme == "https" and status in {301, 302, 303, 307, 308}:
+        for line, value in headers.get("location", ()):
+            if re.match(r"http://[^/\s?#]", value, re.IGNORECASE):
+                flag("HTTP-HTTPS-REDIRECT-TO-HTTP", line)
 
     # Structured dictionary members use the last definition of each key.
     permissions = {}

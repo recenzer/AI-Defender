@@ -150,6 +150,16 @@ def _scan_codex(path: str, config: dict) -> list[Finding]:
         findings = _scan_codex_access(path, config)
     except ValueError:
         findings = [_uninspected(path)]
+    if config.get("sandbox_mode") == "workspace-write" and "default_permissions" not in config:
+        try:
+            if _flag(_table(config.get("sandbox_workspace_write", {})), "network_access"):
+                findings.append(_finding(
+                    path, "AGENT.CODEX.WORKSPACE_NETWORK_ACCESS", "medium",
+                    "This Codex workspace-write sandbox explicitly permits network access for commands.",
+                    "Disable network access when local operations suffice and approve outbound actions individually.",
+                ))
+        except ValueError:
+            findings.append(_uninspected(path))
     if "mcp_servers" in config:
         try:
             findings.extend(_scan_mcp_servers(path, config["mcp_servers"], codex=True))
@@ -189,6 +199,13 @@ def _scan_claude(path: str, config: dict) -> list[Finding]:
     allows = _claude_rules(permissions, "allow")
     prevents = _claude_rules(permissions, "deny") | _claude_rules(permissions, "ask")
     sandbox = _table(config.get("sandbox", {}))
+    if (permissions.get("defaultMode") == "bypassPermissions" and
+            permissions.get("disableBypassPermissionsMode") != "disable"):
+        findings.append(_finding(
+            path, "AGENT.CLAUDE.BYPASS_DEFAULT_MODE", "high",
+            "This Claude Code settings file requests a default mode that skips permission prompts.",
+            "Use the default approval mode and grant narrow permissions for reviewed operations.",
+        ))
     for shell in ("Bash", "PowerShell"):
         broad = {shell, f"{shell}(*)"}
         if not allows & broad or prevents & (broad | {"*"}):

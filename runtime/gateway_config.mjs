@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { releaseStatePath } from './release_ledger.mjs';
 import { artifactContains, readRegular } from './release_manifest.mjs';
+import { parseStrictJson } from './strict_json.mjs';
 
 const decode = new TextDecoder('utf-8', { fatal: true });
 const required = ['database', 'artifactRoot', 'manifest', 'module', 'scope', 'revision',
@@ -16,7 +17,7 @@ export function readText(path, limit) {
 
 export function readGatewayConfig(configPath, { revocationOnly = false } = {}) {
   const file = resolve(configPath);
-  const settings = JSON.parse(readText(file, 8192));
+  const settings = parseStrictJson(readText(file, 8192));
   if (!settings || Object.keys(settings).length !== required.length ||
       !required.every((field) => Object.hasOwn(settings, field))) throw new Error('Invalid settings');
   const port = settings.port;

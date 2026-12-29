@@ -36,6 +36,14 @@ _HOST_FIELDS = (
     ("hostPID", "WORKLOAD-HOST-PID", "This pod specification enables sharing of the node's process namespace."),
     ("hostIPC", "WORKLOAD-HOST-IPC", "This pod specification enables sharing of the node's IPC namespace."),
 )
+_SENSITIVE_CAPABILITIES = (
+    ({"SYS_MODULE", "SYS_RAWIO"}, "WORKLOAD-CAP-KERNEL-ACCESS", "high",
+     "A container explicitly requests access to kernel modules or raw hardware I/O."),
+    ({"NET_ADMIN"}, "WORKLOAD-CAP-NET-ADMIN", "medium",
+     "A container explicitly requests authority to change network settings in its network namespace."),
+    ({"SYS_PTRACE"}, "WORKLOAD-CAP-PROCESS-TRACE", "medium",
+     "A container explicitly requests a capability for inspecting other processes in its process namespace."),
+)
 
 
 def _invalid() -> ValueError:
@@ -130,6 +138,15 @@ def _pod_checks(spec: dict) -> list[Finding]:
     for key, rule, message in _HOST_FIELDS:
         if _boolean(spec, key):
             findings.append(_finding(rule, "high", message, "Disable host namespace sharing unless a reviewed system workload requires it."))
+    if _boolean(spec, "shareProcessNamespace") and spec.get("hostPID") is not True:
+        findings.append(_finding("WORKLOAD-POD-PID-SHARED", "low",
+                                 "This workload explicitly shares a process namespace among containers in the pod.",
+                                 "Keep processes isolated across containers unless shared visibility is required and reviewed."))
+    if _boolean(spec, "automountServiceAccountToken") is True and _text(
+            spec.get("serviceAccountName") or spec.get("serviceAccount") or None) in {None, "default"}:
+        findings.append(_finding("WORKLOAD-DEFAULT-SERVICE-ACCOUNT-TOKEN", "low",
+                                 "The workload explicitly requests an automatically mounted token for the default service account.",
+                                 "Disable token automount when the API is unused or use a dedicated least-privilege service account."))
     has_host_path = False
     for volume in _array(spec, "volumes", _MAX_VOLUMES):
         if not isinstance(volume, dict):
@@ -167,14 +184,23 @@ def _linux(context: dict, shared: tuple, line: int) -> list[Finding]:
     privileged = _boolean(context, "privileged")
     escalation = _boolean(context, "allowPrivilegeEscalation")
     capabilities = _object(context, "capabilities")
-    additions = {_text(value, required=True) for value in _array(capabilities, "add", _MAX_CAPABILITIES)}
+    additions = {_text(value, required=True).removeprefix("CAP_")
+                 for value in _array(capabilities, "add", _MAX_CAPABILITIES)}
     drops = {_text(value, required=True) for value in _array(capabilities, "drop", _MAX_CAPABILITIES)}
     if privileged:
         findings.append(_finding("WORKLOAD-PRIVILEGED", "high", "A container explicitly requests privileged mode.",
                                  "Disable privileged mode and grant only the reviewed capabilities required by the workload.", line))
-    if additions.intersection({"SYS_ADMIN", "CAP_SYS_ADMIN"}):
+    if "SYS_ADMIN" in additions:
         findings.append(_finding("WORKLOAD-CAP-SYS-ADMIN", "high", "A container explicitly adds the broad Linux SYS_ADMIN capability.",
                                  "Remove SYS_ADMIN; it also prevents allowPrivilegeEscalation from enforcing a denial.", line))
+    for selected, rule, severity, message in _SENSITIVE_CAPABILITIES:
+        if not privileged and additions.intersection(selected):
+            findings.append(_finding(rule, severity, message,
+                                     "Remove the capability unless a documented, least-privilege requirement justifies it.", line))
+    if not privileged and _text(context.get("procMount")) == "Unmasked":
+        findings.append(_finding("WORKLOAD-PROC-MASK-OFF", "medium",
+                                 "A container explicitly requests an unmasked procfs.",
+                                 "Use the default procfs masking unless the workload requires reviewed access to those paths.", line))
     if escalation is True:
         findings.append(_finding("WORKLOAD-ESCALATION", "medium", "A container explicitly allows privilege escalation.",
                                  "Set allowPrivilegeEscalation false and remove privileges that bypass the setting.", line))
@@ -213,6 +239,15 @@ def _ports(container: dict) -> bool:
     return mapped
 
 
+def _bidirectional_mount(container: dict) -> bool:
+    found = False
+    for mount in _array(container, "volumeMounts", _MAX_VOLUMES):
+        if not isinstance(mount, dict):
+            raise _invalid()
+        found |= _text(mount.get("mountPropagation")) == "Bidirectional"
+    return found
+
+
 def check_workload_snapshot(data: dict) -> list[Finding]:
     """Check a single recognized object without accessing Kubernetes or its registry."""
     spec = _pod_spec(data)
@@ -243,6 +278,11 @@ def check_workload_snapshot(data: dict) -> list[Finding]:
                                          "Run normally isolated Windows containers unless host access is explicitly reviewed.", line))
             if not windows:
                 findings.extend(_linux(context, shared_linux, line))
+                if _bidirectional_mount(container):
+                    findings.append(_finding("WORKLOAD-BIDIRECTIONAL-MOUNT-PROPAGATION", "medium",
+                                             "A volume mount selects propagation from the container back to the node.",
+                                             "Use None or HostToContainer propagation unless bidirectional sharing is required and reviewed.",
+                                             line))
             if _ports(container):
                 findings.append(_finding("WORKLOAD-HOST-PORT", "medium", "A container explicitly maps a port on the node.",
                                          "Prefer a controlled service or ingress and verify network reachability separately.", line))

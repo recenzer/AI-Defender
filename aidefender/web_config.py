@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 from dataclasses import dataclass
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
-from .framework_source import _field, _items, _literal, _literal_secret
+from .framework_source import _field, _items, _literal, _literal_fields, _literal_secret
 from .model import Finding
 
 
@@ -108,7 +110,8 @@ _RULES = (
           "В Django снят лимит числа файлов в одном запросе.",
           "Задай максимальное число файлов в одном запросе."),
     _Rule("UPLOAD_DIRECTORY_WORLD_WRITABLE", "FILE_UPLOAD_DIRECTORY_PERMISSIONS",
-          lambda n: isinstance(n, ast.Constant) and type(n.value) is int and bool(n.value & 0o002),
+          lambda n: isinstance(n, ast.Constant) and type(n.value) is int and 0 <= n.value <= 0o7777
+          and bool(n.value & 0o002),
           "Django requests world-writable upload directories.",
           "Remove write permission for others and restrict the upload directory.",
           "Для каталогов загрузки Django запрошены права записи для всех.",
@@ -199,4 +202,80 @@ def django_web_findings(path: str, settings: dict[str, ast.expr]) -> list[Findin
         if root == "SECURE_REDIRECT_EXEMPT" and _literal(settings.get("SECURE_SSL_REDIRECT"), False):
             continue
         findings.append(Finding(rule.code, rule.severity, path, node.lineno, rule.message, rule.fix))
+    findings.extend(_django_deployment_findings(path, settings))
+    return findings
+
+
+def _literal_string(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def _remote_host(host):
+    host = host.casefold().rstrip(".") if host else ""
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        return not ip_address(host).is_loopback
+    except ValueError:
+        return not host.startswith(("/", "\\"))
+
+
+def _django_deployment_findings(path, settings):
+    findings = []
+
+    def add(node, rule, severity, message, fix):
+        findings.append(Finding(f"SRC.DJANGO.{rule}", severity, path, node.lineno, message, fix))
+
+    middleware = _items(settings.get("MIDDLEWARE"))
+    if (middleware and all(_literal_string(item) for item in middleware)
+            and any(_literal(item, "django.contrib.auth.middleware.AuthenticationMiddleware") for item in middleware)
+            and not any(_literal(item, "django.middleware.csrf.CsrfViewMiddleware") for item in middleware)):
+        add(settings["MIDDLEWARE"], "CSRF_MIDDLEWARE_ABSENT", "medium",
+            "The explicit Django middleware list has authentication without the built-in CSRF middleware.",
+            "Install CsrfViewMiddleware for session-authenticated requests or verify equivalent protection on each view.")
+
+    forwarded = settings.get("USE_X_FORWARDED_HOST")
+    if _literal(forwarded, True):
+        add(forwarded, "FORWARDED_HOST_TRUST_ENABLED", "low",
+            "Django is configured to read the host from X-Forwarded-Host.",
+            "Enable this only behind a trusted proxy that overwrites incoming forwarding headers.")
+
+    host = settings.get("EMAIL_HOST")
+    backend = settings.get("EMAIL_BACKEND")
+    mail_password = settings.get("EMAIL_HOST_PASSWORD")
+    if ((backend is None or _literal(backend, "django.core.mail.backends.smtp.EmailBackend"))
+            and _remote_host(_literal_string(host)) and _literal_secret(settings.get("EMAIL_HOST_USER"))
+            and mail_password is not None and not _literal(mail_password, "") and not _literal(mail_password, None)
+            and all(_literal(settings.get(name), False) for name in ("EMAIL_USE_TLS", "EMAIL_USE_SSL"))):
+        add(host, "SMTP_AUTH_CLEARTEXT", "high",
+            "Django configures authenticated remote SMTP with both transport encryption options disabled.",
+            "Configure verified STARTTLS or implicit TLS as required by the SMTP provider.")
+
+    for database in _literal_fields(settings.get("DATABASES")).values():
+        engine = _literal_string(_field(database, "ENGINE"))
+        password = _field(database, "PASSWORD")
+        if engine in {"django.db.backends.postgresql", "django.db.backends.mysql", "django.db.backends.oracle"} and (
+            _literal_secret(password)
+        ):
+            add(password, "LITERAL_DATABASE_PASSWORD", "high",
+                "A Django database configuration embeds its password in source.",
+                "Load database passwords from protected configuration and rotate credentials that were shared.")
+
+    for cache in _literal_fields(settings.get("CACHES")).values():
+        if not any(_literal(_field(cache, "BACKEND"), name) for name in
+                   ("django.core.cache.backends.redis.RedisCache", "django_redis.cache.RedisCache")):
+            continue
+        location = _field(cache, "LOCATION")
+        for endpoint in _items(location) or (location,):
+            try:
+                address = urlsplit(_literal_string(endpoint))
+                cleartext_credentials = (
+                    address.scheme == "redis" and bool(address.password) and _remote_host(address.hostname)
+                )
+            except ValueError:
+                continue
+            if cleartext_credentials:
+                add(endpoint, "REDIS_AUTH_CLEARTEXT", "high",
+                    "A remote Django Redis cache connection includes credentials in a cleartext Redis URL.",
+                    "Use a verified rediss:// connection and load credentials from protected configuration.")
     return findings

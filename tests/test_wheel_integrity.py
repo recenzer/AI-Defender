@@ -30,12 +30,14 @@ class WheelIntegrityTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.path = Path(scratch.name) / "fixture-1.0-py3-none-any.whl"
 
-    def fixture(self, *, files=None, record=None, extra=()):
+    def fixture(self, *, files=None, record=None, extra=(), rewrite=None):
         contents = {
             f"{_ROOT}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
             f"{_ROOT}/METADATA": b"Metadata-Version: 2.1\nName: fixture\nVersion: 1.0\n",
             _MODULE: _PAYLOAD,
         }
+        if rewrite is not None:
+            rewrite(contents)
         rows = {name: _record_row(name, data) for name, data in contents.items()}
         if files is not None:
             files(contents)
@@ -53,7 +55,7 @@ class WheelIntegrityTests(unittest.TestCase):
             archive.writestr(_RECORD, manifest.getvalue().encode("utf-8"))
         return hashlib.sha256(self.path.read_bytes()).hexdigest()
 
-    def command(self, *args, status, code=None, path=None):
+    def command(self, *args, status, code=None, path=None, verified=3):
         result = subprocess.run(
             [sys.executable, "-B", "-m", "aidefender", "wheel-integrity", *map(str, args)],
             cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=10, check=False,
@@ -68,7 +70,7 @@ class WheelIntegrityTests(unittest.TestCase):
             self.assertEqual(report["issues"], [issue])
         else:
             self.assertEqual(report["issues"], [])
-            self.assertEqual(report["verified_files"], 3)
+            self.assertEqual(report["verified_files"], verified)
 
     def test_digest_mismatch_and_missing_inputs(self):
         pin = self.fixture()
@@ -108,6 +110,47 @@ class WheelIntegrityTests(unittest.TestCase):
         self.command(self.path, "--sha256", pin, status="passed")
         pin = self.fixture(extra=["Fixture/"])
         self.command(self.path, "--sha256", pin, status="incomplete", code="ambiguous_wheel_paths")
+
+    def test_pinned_wheel_layout_and_identity(self):
+        metadata = f"{_ROOT}/METADATA"
+        wheel = f"{_ROOT}/WHEEL"
+        wrong_name = b"Metadata-Version: 2.1\nName: other\nVersion: 1.0\n"
+        cases = (
+            ("wheel_filename_identity_mismatch", _ROOT, "other-1.0-py3-none-any.whl", None),
+            ("wheel_metadata_identity_mismatch", metadata, None, lambda files: files.update({metadata: wrong_name})),
+            ("wheel_filename_tag_mismatch", wheel, "fixture-1.0-py2.py3-none-any.whl", None),
+            ("wheel_filename_build_mismatch", wheel, "fixture-1.0-2-py3-none-any.whl",
+             lambda files: files.update({wheel: files[wheel] + b"Build: 1\n"})),
+            ("wheel_invalid_data_install_scheme", "fixture-1.0.data/mystery/config.txt", None,
+             lambda files: files.update({"fixture-1.0.data/mystery/config.txt": b"data\n"})),
+            ("wheel_install_destination_collision", "fixture-1.0.data/purelib/fixture/module.py", None,
+             lambda files: files.update({"fixture-1.0.data/purelib/fixture/module.py": b"other data\n"})),
+        )
+        original = self.path
+        for code, path, filename, rewrite in cases:
+            with self.subTest(code=code):
+                if filename is not None:
+                    self.path = original.with_name(filename)
+                pin = self.fixture(rewrite=rewrite)
+                self.command(self.path, "--sha256", pin, status="blocked", code=code, path=path)
+                self.command(self.path, status="incomplete", code="missing_or_invalid_wheel_digest")
+                self.path = original
+                corrected = self.fixture()
+                self.command(self.path, "--sha256", corrected, status="passed")
+
+    def test_compatible_tags_build_data_and_archive_renames(self):
+        wheel = f"{_ROOT}/WHEEL"
+        original = self.path
+        self.path = original.with_name("fixture-1.0.0-2-py2.py3-none-any.whl")
+        pin = self.fixture(rewrite=lambda files: files.update({
+            wheel: files[wheel] + b"Tag: py2-none-any\nBuild: 2\n",
+            "fixture-1.0.data/purelib/fixture/other.py": b"VALUE = 2\n",
+            "fixture-1.0.data/scripts/module.py": b"VALUE = 3\n",
+        }))
+        self.command(self.path, "--sha256", pin, status="passed", verified=5)
+        renamed = original.with_name("stored-copy.whl")
+        self.path.rename(renamed)
+        self.command(renamed, "--sha256", pin, status="passed", verified=5)
 
 
 if __name__ == "__main__":

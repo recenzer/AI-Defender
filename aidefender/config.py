@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from functools import partial
+from ipaddress import ip_address
 from pathlib import PurePosixPath
 from shlex import shlex
 
@@ -24,7 +25,7 @@ from .spring_config import scan_spring_config
 
 
 _LIST = "[]"
-_MAPPING = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:\s+(.*)|$)")
+_MAPPING = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_./-]*):(?:\s+(.*)|$)")
 _BLOCK = re.compile(r"[|>](?:[1-9][+-]?|[+-][1-9]?|)")
 _COMPOSE = re.compile(r"(?:docker-)?compose(?:\.[a-z0-9_-]+)*\.ya?ml$")
 _COMMIT = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -48,6 +49,26 @@ _SYS_ADMIN = {"SYS_ADMIN", "CAP_SYS_ADMIN"}
 _YAML_NULL = {"null", "Null", "NULL", "~"}
 _PORT_RANGE = re.compile(r"([0-9]{1,5})(?:-([0-9]{1,5}))?\Z")
 _PORT_MAPPING_FIELDS = {"target", "published", "host_ip", "protocol", "mode"}
+_COMPOSE_SECURITY_OPTIONS = {
+    "apparmor=unconfined": ("APPARMOR-OFF", "disables the AppArmor profile",
+                           "Use the default profile or a reviewed custom profile."),
+    "label=disable": ("SELINUX-OFF", "disables SELinux labeling",
+                      "Keep SELinux separation enabled and apply appropriate volume labels."),
+    "no-new-privileges=false": ("NEW-PRIVILEGES-ALLOWED", "explicitly permits new privileges",
+                                "Enable no-new-privileges if the workload does not require setuid transitions."),
+}
+_KUBE_RBAC_API = "rbac.authorization.k8s.io/v1"
+_KUBE_ADMIN_SUBJECTS = {
+    ("Group", "system:unauthenticated"): (
+        "ANONYMOUS-CLUSTER-ADMIN", "A cluster-admin binding includes unauthenticated requests.",
+        "Remove the unauthenticated group from administrative bindings."),
+    ("Group", "system:authenticated"): (
+        "ALL-AUTHENTICATED-CLUSTER-ADMIN", "A cluster-admin binding includes every authenticated identity.",
+        "Bind named administrator groups or dedicated service accounts with narrowly scoped privileges."),
+    ("ServiceAccount", "default"): (
+        "DEFAULT-SA-CLUSTER-ADMIN", "A cluster-admin binding grants access to a namespace's default service account.",
+        "Use a dedicated service account and bind only the permissions its workload requires."),
+}
 
 
 @dataclass(frozen=True)
@@ -253,6 +274,7 @@ def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
     findings = scan_aspnet_compose(path, entries)
     findings.extend(_compose_port_findings(path, entries))
     node_tls: dict[str, _Entry | None] = {}
+    security_options: dict[tuple[str, str], _Entry] = {}
     for entry in entries:
         if len(entry.path) < 3 or entry.path[0] != "services" or entry.path[1] == _LIST:
             continue
@@ -263,6 +285,11 @@ def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
             name, _, value = entry.value.partition("=")
             if not entry.opaque and name == _NODE_TLS:
                 node_tls[entry.path[1]] = entry if value == "0" else None
+        if option == ("security_opt", _LIST):
+            normalized = entry.value.replace(":", "=", 1)
+            name = normalized.partition("=")[0]
+            if name in {"apparmor", "no-new-privileges"}:
+                security_options[(entry.path[1], name)] = entry
         if entry.opaque:
             continue
         if option in {("privileged",), ("build", "privileged")} and entry.value.lower() == "true":
@@ -291,8 +318,35 @@ def _compose(path: str, entries: list[_Entry]) -> list[Finding]:
                 "A Compose service explicitly disables seccomp confinement.",
                 "Remove the unconfined setting to use the default profile or select an approved custom profile.",
             ))
+        else:
+            findings.extend(_compose_hardening(path, entry, option))
+    for entry in security_options.values():
+        finding = _compose_security_option(path, entry)
+        if finding:
+            findings.append(finding)
     findings.extend(_node_tls_finding(path, entry.line) for entry in node_tls.values() if entry is not None)
     return findings
+
+
+def _compose_security_option(path: str, entry: _Entry) -> Finding | None:
+    check = _COMPOSE_SECURITY_OPTIONS.get(entry.value.replace(":", "=", 1))
+    if check and not entry.opaque:
+        rule, condition, fix = check
+        return _finding(path, entry.line, "CFG-COMPOSE-" + rule, "medium",
+                        f"A Compose service {condition}.", fix)
+    return None
+
+
+def _compose_hardening(path: str, entry: _Entry, option: tuple[str, ...]) -> list[Finding]:
+    value = entry.value
+    if option == ("security_opt", _LIST) and value in {"label=disable", "label:disable"}:
+        finding = _compose_security_option(path, entry)
+        return [finding] if finding else []
+    elif option == ("build", "network") and value == "host":
+        return [_finding(path, entry.line, "CFG-COMPOSE-BUILD-HOST-NETWORK", "medium",
+                         "Compose requests host networking during image build steps.",
+                         "Use the default build network or disable networking for build steps that need no access.")]
+    return []
 
 
 def _kubernetes_node_tls(path: str, entries: list[_Entry], prefix: tuple[str, ...]) -> list[Finding]:
@@ -317,6 +371,15 @@ def _kubernetes_node_tls(path: str, entries: list[_Entry], prefix: tuple[str, ..
 
 def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
     header = {entry.path[0]: entry.value for entry in entries if len(entry.path) == 1 and not entry.opaque}
+    if header.get("apiVersion") == _KUBE_RBAC_API:
+        return _kubernetes_rbac(path, header.get("kind"), entries)
+    if (header.get("apiVersion"), header.get("kind")) in {
+        ("networking.k8s.io/v1", "NetworkPolicy"),
+        ("admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration"),
+        ("v1", "Secret"),
+        ("v1", "Service"),
+    }:
+        return _kubernetes_resource(path, header["kind"], entries)
     if header.get("apiVersion", "").split("/", 1)[0] not in {"v1", "apps", "batch"}:
         return []
     prefix = _KUBE_SPEC.get(header.get("kind", ""))
@@ -324,8 +387,11 @@ def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
         return []
     findings = scan_aspnet_kubernetes(path, entries, prefix)
     findings.extend(_kubernetes_node_tls(path, entries, prefix))
-    windows = any(entry.path == (*prefix, "os", "name") and entry.value == "windows" and not entry.opaque
-                  for entry in entries)
+    platform_paths = (("os", "name"), ("nodeSelector", "kubernetes.io/os"))
+    platform = {entry.path[len(prefix):]: entry.value for entry in entries
+                if not entry.opaque and entry.path[:len(prefix)] == prefix
+                and entry.path[len(prefix):] in platform_paths}
+    windows = platform.get(platform_paths[0], platform.get(platform_paths[1])) == "windows"
     for entry in entries:
         if entry.opaque or entry.path[:len(prefix)] != prefix:
             continue
@@ -359,7 +425,7 @@ def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
                     path, entry.line, "CFG-KUBE-ESCALATION", "medium", "A Kubernetes container explicitly permits privilege escalation.",
                     "Set allowPrivilegeEscalation to false and test the workload with reduced permissions.",
                 ))
-            elif option[3:] == ("seccompProfile", "type") and entry.value == "Unconfined":
+            elif not windows and option[3:] == ("seccompProfile", "type") and entry.value == "Unconfined":
                 findings.append(_finding(
                     path, entry.line, "CFG-KUBE-SECCOMP-OFF", "high", "A Kubernetes container explicitly disables seccomp confinement.",
                     "Use RuntimeDefault or a reviewed localhost seccomp profile.",
@@ -370,7 +436,126 @@ def _kubernetes(path: str, entries: list[_Entry]) -> list[Finding]:
                     "A Kubernetes container explicitly requests CAP_SYS_ADMIN.",
                     "Remove CAP_SYS_ADMIN and apply an appropriate Pod Security Standard.",
                 ))
+        if (option == ("securityContext", "windowsOptions", "runAsUserName") or
+                option[:3] in _CONTAINER_SECURITY and option[3:] == ("windowsOptions", "runAsUserName")):
+            if value == "containeradministrator":
+                findings.append(_finding(
+                    path, entry.line, "CFG-KUBE-WINDOWS-ADMIN-USER", "medium",
+                    "A workload explicitly selects the Windows ContainerAdministrator user.",
+                    "Use ContainerUser or an account with only the permissions the application requires.",
+                ))
     return findings
+
+
+def _kubernetes_resource(path: str, kind: str, entries: list[_Entry]) -> list[Finding]:
+    if kind == "NetworkPolicy":
+        return _kubernetes_network_policy(path, entries)
+    for entry in entries:
+        if entry.opaque:
+            continue
+        if kind == "Secret" and entry.path == ("type",) and entry.value == "kubernetes.io/service-account-token":
+            return [_finding(
+                path, entry.line, "CFG-KUBE-LONG-LIVED-SA-TOKEN", "medium",
+                "The manifest requests a legacy, long-lived service account token Secret.",
+                "Use a projected bound token or a time-limited TokenRequest and revoke unused legacy tokens.",
+            )]
+        if kind == "Service" and entry.path == ("spec", "externalIPs", _LIST):
+            try:
+                address = ip_address(entry.value)
+            except ValueError:
+                continue
+            if not (address.is_loopback or address.is_unspecified):
+                return [_finding(
+                    path, entry.line, "CFG-KUBE-SERVICE-EXTERNAL-IPS", "medium",
+                    "A Service explicitly claims an external destination address.",
+                    "Use a managed ingress or load balancer and limit who can assign external addresses.",
+                )]
+    return [
+        _finding(path, entry.line, "CFG-KUBE-VALIDATION-FAIL-OPEN", "medium",
+                 "A validating admission webhook explicitly allows admission to continue after a webhook error.",
+                 "Use failurePolicy: Fail for required controls and make the webhook highly available.")
+        for entry in entries if kind == "ValidatingWebhookConfiguration" and not entry.opaque
+        and entry.path == ("webhooks", _LIST, "failurePolicy") and entry.value == "Ignore"
+    ]
+
+
+def _kubernetes_network_policy(path: str, entries: list[_Entry]) -> list[Finding]:
+    if not any(item.path == ("spec", "podSelector") and re.fullmatch(r"\{\s*\}", item.raw)
+               for item in entries):
+        return []
+    types = next((item for item in entries if item.path == ("spec", "policyTypes")), None)
+    if types is None or types.raw in {"[]", "null", "~"}:
+        directions = {"Ingress", "Egress"}
+    elif types.opaque:
+        value = re.fullmatch(r"\[\s*(['\"]?)(Ingress|Egress)\1\s*(?:,\s*(['\"]?)(Ingress|Egress)\3\s*)?\]", types.raw)
+        directions = {value[2], value[4]} if value else set()
+    else:
+        directions = {item.value for item in entries if item.path == ("spec", "policyTypes", _LIST) and not item.opaque}
+    findings = []
+    for direction in ("Ingress", "Egress"):
+        if direction not in directions:
+            continue
+        key = ("spec", direction.lower())
+        rule = next((item for item in entries if
+                     (item.path == (*key, _LIST) and re.fullmatch(r"\{\s*\}", item.raw)) or
+                     (item.path == key and re.fullmatch(r"\[\s*\{\s*\}\s*\]", item.raw))), None)
+        if rule is not None:
+            findings.append(_finding(
+                path, rule.line, "CFG-KUBE-NETPOL-ALLOW-ALL-" + direction.upper(), "medium",
+                f"The NetworkPolicy explicitly allows all {direction.lower()} for every pod in its namespace.",
+                "Replace the empty rule with explicit permitted peers and ports.",
+            ))
+    return findings
+
+
+def _kubernetes_rbac(path: str, kind: str | None, entries: list[_Entry]) -> list[Finding]:
+    if kind == "ClusterRoleBinding":
+        role = {entry.path[-1]: entry.value for entry in entries
+                if len(entry.path) == 2 and entry.path[0] == "roleRef" and not entry.opaque}
+        if role != {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"}:
+            return []
+        subjects: dict[int, dict[str, _Entry]] = {}
+        for entry in entries:
+            if entry.path[:2] == ("subjects", _LIST) and len(entry.path) == 3 and not entry.opaque:
+                subjects.setdefault(entry.list_items[0], {})[entry.path[-1]] = entry
+        findings = []
+        for subject in subjects.values():
+            if not {"kind", "name"} <= subject.keys():
+                continue
+            account, name = subject["kind"].value, subject["name"]
+            api_group = subject.get("apiGroup")
+            expected_group = "" if account == "ServiceAccount" else "rbac.authorization.k8s.io"
+            if api_group and api_group.value != expected_group:
+                continue
+            if account == "ServiceAccount" and not (subject.get("namespace") and subject["namespace"].value):
+                continue
+            check = _KUBE_ADMIN_SUBJECTS.get((account, name.value))
+            if check:
+                rule, message, fix = check
+                findings.append(_finding(path, name.line, "CFG-KUBE-" + rule, "high", message, fix))
+        return findings
+    if kind != "ClusterRole":
+        return []
+    wildcards: dict[int, dict[str, int]] = {}
+    constrained = set()
+    for entry in entries:
+        if len(entry.path) < 3 or entry.path[:2] != ("rules", _LIST):
+            continue
+        field = entry.path[2]
+        if field == "resourceNames" and entry.raw not in {"", "[]", "null", "~"}:
+            constrained.add(entry.list_items[0])
+        if field not in {"apiGroups", "resources", "verbs"}:
+            continue
+        block_wildcard = entry.path[3:] == (_LIST,) and not entry.opaque and entry.raw in {"'*'", '"*"'}
+        flow_wildcard = len(entry.path) == 3 and entry.raw in {"['*']", '["*"]'}
+        if block_wildcard or flow_wildcard:
+            wildcards.setdefault(entry.list_items[0], {})[field] = entry.line
+    return [
+        _finding(path, fields["verbs"], "CFG-KUBE-WILDCARD-CLUSTER-ROLE", "high",
+                 "A ClusterRole grants all verbs on all resources in all API groups.",
+                 "Enumerate required API groups, resources and verbs in narrowly scoped roles.")
+        for rule, fields in wildcards.items() if len(fields) == 3 and rule not in constrained
+    ]
 
 
 def _workflow(path: str, entries: list[_Entry], *, composite: bool = False) -> list[Finding]:

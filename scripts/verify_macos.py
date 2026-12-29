@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import platform
 import plistlib
-import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -44,7 +43,7 @@ def open_window(bundle, helper, fixture, env):
     try:
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            result = subprocess.run([helper], capture_output=True, text=True, timeout=5)
+            result = subprocess.run([helper, bundle], capture_output=True, text=True, timeout=5)
             if result.returncode == 0:
                 pid, window_id = map(int, result.stdout.split())
                 yield window_id
@@ -53,15 +52,27 @@ def open_window(bundle, helper, fixture, env):
         raise SystemExit("No visible window from the app started through Launch Services.")
     finally:
         if pid is not None:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                deadline = monotonic() + 5
-                while monotonic() < deadline:
-                    os.kill(pid, 0)
-                    sleep(.1)
-                raise SystemExit("The app did not exit after the window check.")
-            except ProcessLookupError:
-                pass
+            stop_window(helper, bundle, pid)
+
+
+def stop_window(helper, bundle, pid):
+    # Launch Services identifies the exact app instance and ignores reaped processes.
+    args = [helper, bundle, str(pid)]
+    for action, timeout in (("terminate", 8), ("force", 5)):
+        request = subprocess.run([*args, action], timeout=5)
+        if request.returncode == 1:
+            return
+        if request.returncode not in (0, 3):
+            raise SystemExit("Unable to request shutdown of the test app.")
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            status = subprocess.run(args, timeout=5).returncode
+            if status == 1:
+                return
+            if status != 0:
+                raise SystemExit("Unable to verify shutdown of the test app.")
+            sleep(.25)
+    raise SystemExit("The test app is still running after shutdown.")
 
 
 def main():

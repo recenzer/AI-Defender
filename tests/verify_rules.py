@@ -24,6 +24,7 @@ SUITES = (
     "test_release_review",
     "test_release_packages", "test_release_secrets", "test_release_services",
     "test_infra_baseline_cli", "test_infra_release_checks", "test_wheel_integrity", "test_npm_release_cli",
+    "test_rule_expansion_config", "test_rule_expansion_source", "test_rule_expansion_infra",
 )
 GAPS = {
     "AGENT.CONFIG.UNINSPECTED", "SCAN.INPUT.INCOMPLETE", "CONTAINER-SNAPSHOT-INCOMPLETE",

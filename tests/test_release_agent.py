@@ -14,6 +14,22 @@ def sandbox(**fields):
 
 
 class AgentReleaseTests(unittest.TestCase):
+    def test_explicit_approval_bypass_and_workspace_network(self):
+        unsafe = {"permissions": {"defaultMode": "bypassPermissions"}}
+        fixed = {"permissions": {"defaultMode": "default"}}
+        check_pair(self, "AGENT.CLAUDE.BYPASS_DEFAULT_MODE", CLAUDE_PATH, json.dumps(unsafe), json.dumps(fixed),
+                   line=1, missing='{"permissions":')
+        disabled = {"permissions": {**unsafe["permissions"], "disableBypassPermissionsMode": "disable"}}
+        self.assertEqual(scan_text(CLAUDE_PATH, json.dumps(disabled))[1]["findings"], [])
+
+        prefix = 'sandbox_mode = "workspace-write"\n[sandbox_workspace_write]\n'
+        check_pair(self, "AGENT.CODEX.WORKSPACE_NETWORK_ACCESS", ".codex/config.toml",
+                   prefix + "network_access = true", prefix + "network_access = false", line=1,
+                   missing=prefix + "network_access =")
+        for config in (prefix.replace("workspace-write", "read-only") + "network_access = true",
+                       'default_permissions = ":read-only"\n' + prefix + "network_access = true"):
+            self.assertEqual(scan_text(".codex/config.toml", config)[1]["findings"], [])
+
     def test_explicit_project_permissions(self):
         for suffix, bad, good in [
             ("MCP_AUTO_APPROVE", {"enableAllProjectMcpServers": True}, {"enableAllProjectMcpServers": False}),
